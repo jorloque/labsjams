@@ -1,0 +1,261 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Replica del reto de AWS Jam "Prepararse para fallar (cambio)".
+  Crea una VPC con dos subredes publicas en dos zonas, un Application Load Balancer,
+  un listener HTTP:80, un grupo de destino y dos instancias EC2 con una web.
+  En modo "roto" (por defecto) el grupo de destino nace VACIO (Tarea 1) y con la
+  PERSISTENCIA activada durante 1 dia (Tarea 2), igual que en la jam.
+  Pensada para AWS Academy Learner Lab: sin recursos IAM, instancias t3.micro,
+  region us-east-1 o us-west-2.
+
+Parameters:
+  ModoEscenario:
+    Type: String
+    Default: roto
+    AllowedValues: [roto, resuelto]
+    Description: >
+      "roto" = estado inicial del reto (sin destinos y con persistencia).
+      "resuelto" = las dos instancias registradas y la persistencia desactivada.
+  Clave1:
+    Type: String
+    Default: GnK2e
+    Description: Clave que muestra la instancia de la zona A (Key 1)
+  Clave2:
+    Type: String
+    Default: looPS
+    Description: Clave que muestra la instancia de la zona B (Key 2)
+  TipoInstancia:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.nano, t3.micro, t3.small]
+    Description: El Learner Lab solo permite tamaños nano, micro, small, medium o large
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Ultima Amazon Linux 2023 (se resuelve desde SSM Parameter Store)
+
+Conditions:
+  EsResuelto: !Equals [!Ref ModoEscenario, resuelto]
+
+Resources:
+
+  # ---------- Red ----------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: jam-alb-vpc}]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: jam-alb-igw}]
+
+  VpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  SubredA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: jam-alb-publica-a}]
+
+  SubredB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: jam-alb-publica-b}]
+
+  TablaRutas:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: jam-alb-rt-publica}]
+
+  RutaInternet:
+    Type: AWS::EC2::Route
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      RouteTableId: !Ref TablaRutas
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  AsociacionA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubredA
+      RouteTableId: !Ref TablaRutas
+
+  AsociacionB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubredB
+      RouteTableId: !Ref TablaRutas
+
+  # ---------- Seguridad ----------
+  SgAlb:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTP desde Internet hacia el ALB
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags: [{Key: Name, Value: jam-alb-sg-alb}]
+
+  SgEc2:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTP solo desde el ALB hacia las instancias
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref SgAlb
+      Tags: [{Key: Name, Value: jam-alb-sg-ec2}]
+
+  # ---------- Instancias web ----------
+  InstanciaA:
+    Type: AWS::EC2::Instance
+    DependsOn: RutaInternet
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref TipoInstancia
+      SubnetId: !Ref SubredA
+      SecurityGroupIds: [!Ref SgEc2]
+      MetadataOptions:
+        HttpTokens: required
+      Tags: [{Key: Name, Value: jam-web-a}]
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            dnf install -y httpd
+            TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+            ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+            AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+            cat > /var/www/html/index.html <<EOF
+            <html><head><title>AwSome Shop</title></head><body style="font-family:sans-serif">
+            <h1>AwSome Shop</h1>
+            <p>EC2 Instance ID: $ID</p>
+            <p>Availability Zone: $AZ</p>
+            <p>JAM Challenge Key 1: ${Clave}</p>
+            </body></html>
+            EOF
+            systemctl enable --now httpd
+          - Clave: !Ref Clave1
+
+  InstanciaB:
+    Type: AWS::EC2::Instance
+    DependsOn: RutaInternet
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref TipoInstancia
+      SubnetId: !Ref SubredB
+      SecurityGroupIds: [!Ref SgEc2]
+      MetadataOptions:
+        HttpTokens: required
+      Tags: [{Key: Name, Value: jam-web-b}]
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            dnf install -y httpd
+            TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+            ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+            AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+            cat > /var/www/html/index.html <<EOF
+            <html><head><title>AwSome Shop</title></head><body style="font-family:sans-serif">
+            <h1>AwSome Shop</h1>
+            <p>EC2 Instance ID: $ID</p>
+            <p>Availability Zone: $AZ</p>
+            <p>JAM Challenge Key 2: ${Clave}</p>
+            </body></html>
+            EOF
+            systemctl enable --now httpd
+          - Clave: !Ref Clave2
+
+  # ---------- Balanceador ----------
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      Subnets: [!Ref SubredA, !Ref SubredB]
+      SecurityGroups: [!Ref SgAlb]
+
+  GrupoDestino:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      TargetType: instance
+      Protocol: HTTP
+      Port: 80
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      # Tarea 1: en modo "roto" no se registra ninguna instancia
+      Targets: !If
+        - EsResuelto
+        - - Id: !Ref InstanciaA
+            Port: 80
+          - Id: !Ref InstanciaB
+            Port: 80
+        - !Ref AWS::NoValue
+      # Tarea 2: en modo "roto" la persistencia esta activada 1 dia (86400 s)
+      TargetGroupAttributes:
+        - Key: stickiness.enabled
+          Value: !If [EsResuelto, 'false', 'true']
+        - Key: stickiness.type
+          Value: lb_cookie
+        - Key: stickiness.lb_cookie.duration_seconds
+          Value: '86400'
+        - Key: deregistration_delay.timeout_seconds
+          Value: '30'
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref GrupoDestino
+
+Outputs:
+  UrlAlb:
+    Description: Abre esta URL en el navegador
+    Value: !Sub 'http://${Alb.DNSName}'
+  ArnGrupoDestino:
+    Description: Para los comandos de AWS CLI ($TG_ARN)
+    Value: !Ref GrupoDestino
+  InstanciaA:
+    Description: Instancia de la zona A (muestra Key 1)
+    Value: !Ref InstanciaA
+  InstanciaB:
+    Description: Instancia de la zona B (muestra Key 2)
+    Value: !Ref InstanciaB
+  SolucionCli:
+    Description: Comandos que resuelven las dos tareas
+    Value: !Sub >
+      aws elbv2 register-targets --target-group-arn ${GrupoDestino} --targets Id=${InstanciaA},Port=80 Id=${InstanciaB},Port=80 ;
+      aws elbv2 modify-target-group-attributes --target-group-arn ${GrupoDestino} --attributes Key=stickiness.enabled,Value=false

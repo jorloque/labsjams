@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Retos de las Jams · Buscador por servicio</title>
+<style>
+  :root{
+    --bg:#f6f5f1; --panel:#fff; --ink:#17181c; --muted:#5d6068; --line:#dedbd2;
+    --accent:#d9480f; --accent-soft:#fff0e6; --sel:#17181c; --sel-ink:#fff;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ --bg:#121317; --panel:#1b1c21; --ink:#ececec; --muted:#9a9ca4; --line:#2e3038;
+      --accent:#ff8a4c; --accent-soft:#2a1d16; --sel:#ececec; --sel-ink:#121317; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:16px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  .wrap{max-width:1040px;margin:0 auto;padding:40px 20px 64px}
+  header .kicker{font:600 12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;
+    letter-spacing:.12em;text-transform:uppercase;color:var(--accent)}
+  h1{font-size:clamp(28px,4vw,40px);line-height:1.1;margin:10px 0 8px;letter-spacing:-.02em}
+  header p{margin:0;color:var(--muted);max-width:60ch}
+  .controls{margin-top:28px;background:var(--panel);border:1px solid var(--line);
+    border-radius:14px;padding:18px}
+  .row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+  input[type=search]{flex:1 1 260px;font:inherit;padding:10px 14px;border-radius:10px;
+    border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+  input[type=search]:focus{outline:2px solid var(--accent);outline-offset:1px}
+  .mode{display:inline-flex;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  .mode button{font:inherit;font-size:14px;border:0;background:transparent;color:var(--muted);
+    padding:9px 12px;cursor:pointer}
+  .mode button[aria-pressed=true]{background:var(--sel);color:var(--sel-ink)}
+  .label{font-size:13px;color:var(--muted);margin:16px 0 8px}
+  .chips{display:flex;flex-wrap:wrap;gap:8px}
+  .chip{font:inherit;font-size:14px;cursor:pointer;border:1px solid var(--line);
+    background:var(--bg);color:var(--ink);border-radius:999px;padding:6px 12px;
+    display:inline-flex;gap:8px;align-items:center}
+  .chip .n{font:12px ui-monospace,Menlo,monospace;color:var(--muted)}
+  .chip[aria-pressed=true]{background:var(--sel);color:var(--sel-ink);border-color:var(--sel)}
+  .chip[aria-pressed=true] .n{color:inherit;opacity:.7}
+  .chip:focus-visible,.mode button:focus-visible,.clear:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .clear{font:inherit;font-size:14px;background:none;border:0;color:var(--accent);cursor:pointer;padding:6px 4px}
+  .summary{margin:28px 0 12px;color:var(--muted);font-size:14px}
+  .summary b{color:var(--ink)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;
+    display:flex;flex-direction:column;gap:10px}
+  .cat{font:600 11px/1 ui-monospace,Menlo,monospace;letter-spacing:.1em;text-transform:uppercase;color:var(--accent)}
+  .card h2{margin:0;font-size:20px;line-height:1.2;letter-spacing:-.01em}
+  .card p{margin:0;color:var(--muted);font-size:14px}
+  .svc{display:flex;flex-wrap:wrap;gap:6px;margin:0;padding:0;list-style:none}
+  .svc li{font-size:12px;padding:3px 9px;border-radius:6px;border:1px solid var(--line);color:var(--muted)}
+  .svc li.hit{background:var(--accent-soft);border-color:var(--accent);color:var(--ink)}
+  .files{margin-top:auto;display:flex;flex-wrap:wrap;gap:12px;font-size:13px}
+  .files a{color:var(--ink);text-underline-offset:3px}
+  .empty{padding:40px;text-align:center;color:var(--muted);border:1px dashed var(--line);border-radius:14px}
+  footer{margin-top:48px;font-size:13px;color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="kicker">AWS Jam · Labs</div>
+    <h1>Encuentra un reto por servicio</h1>
+    <p>Elige los servicios de AWS que quieres practicar y verás los retos que los usan.</p>
+  </header>
+
+  <section class="controls" aria-label="Filtros">
+    <div class="row">
+      <input type="search" id="q" placeholder="Buscar servicio o reto (p. ej. EC2, Lambda…)" autocomplete="off">
+      <div class="mode" role="group" aria-label="Cómo combinar servicios">
+        <button type="button" data-mode="any" aria-pressed="true">Alguno</button>
+        <button type="button" data-mode="all" aria-pressed="false">Todos</button>
+      </div>
+    </div>
+    <div class="label">Tipos de servicio <button class="clear" id="clear" hidden>Quitar filtros</button></div>
+    <div class="chips" id="chips"></div>
+  </section>
+
+  <div class="summary" id="summary" aria-live="polite"></div>
+  <main class="grid" id="results"></main>
+
+  <footer>Datos extraídos de la primera diapositiva de cada presentación (<code>scripts/generar_retos.py</code>).</footer>
+</div>
+
+<script src="retos.js"></script>
+<script>
+(function(){
+  const RETOS = window.RETOS || [];
+  const norm = s => s.normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase();
+  const state = { sel: new Set(), mode: 'any', q: '' };
+
+  // Recuento de retos por servicio
+  const counts = new Map();
+  RETOS.forEach(r => r.servicios.forEach(s => counts.set(s, (counts.get(s)||0)+1)));
+  const servicios = [...counts.keys()].sort((a,b)=>a.localeCompare(b,'es'));
+
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+  // Estado en la URL para poder compartir un filtro
+  function readHash(){
+    const p = new URLSearchParams(location.hash.slice(1));
+    state.sel = new Set((p.get('s')||'').split('|').filter(s=>counts.has(s)));
+    state.mode = p.get('m')==='all' ? 'all' : 'any';
+    state.q = p.get('q')||'';
+  }
+  function writeHash(){
+    const p = new URLSearchParams();
+    if(state.sel.size) p.set('s',[...state.sel].join('|'));
+    if(state.mode==='all') p.set('m','all');
+    if(state.q) p.set('q',state.q);
+    const h = p.toString();
+    history.replaceState(null,'',h ? '#'+h : location.pathname+location.search);
+  }
+
+  function renderChips(){
+    const q = norm(state.q);
+    $('chips').innerHTML = servicios
+      .filter(s => !q || norm(s).includes(q) || state.sel.has(s))
+      .map(s => `<button type="button" class="chip" data-s="${esc(s)}" aria-pressed="${state.sel.has(s)}">${esc(s)}<span class="n">${counts.get(s)}</span></button>`)
+      .join('') || '<span class="label">Ningún servicio coincide.</span>';
+    $('clear').hidden = !state.sel.size && !state.q;
+    document.querySelectorAll('.mode button').forEach(b=>b.setAttribute('aria-pressed', b.dataset.mode===state.mode));
+  }
+
+  function etiqueta(f){
+    if(/\.pdf$/i.test(f)) return '📄 Guía del reto (PDF)';
+    if(/\.ya?ml$/i.test(f)) return '⚙️ Escenario inicial (CloudFormation)';
+    return esc(f.split('/').pop());
+  }
+
+  function matches(r){
+    const sel = [...state.sel];
+    if(sel.length){
+      const ok = state.mode==='all' ? sel.every(s=>r.servicios.includes(s)) : sel.some(s=>r.servicios.includes(s));
+      if(!ok) return false;
+    }
+    if(state.q){
+      const q = norm(state.q);
+      const hay = norm([r.titulo, r.categoria, r.descripcion, ...r.servicios].join(' '));
+      if(!hay.includes(q)) return false;
+    }
+    return true;
+  }
+
+  function renderResults(){
+    const list = RETOS.filter(matches);
+    const n = list.length;
+    $('summary').innerHTML = `<b>${n}</b> ${n===1?'reto':'retos'} de ${RETOS.length}` +
+      (state.sel.size ? ` · ${state.mode==='all'?'con todos':'con alguno'} de: ${[...state.sel].map(esc).join(', ')}` : '');
+    $('results').innerHTML = n ? list.map(r => `
+      <article class="card">
+        ${r.categoria ? `<div class="cat">${esc(r.categoria)}</div>` : ''}
+        <h2>${esc(r.titulo)}</h2>
+        ${r.descripcion ? `<p>${esc(r.descripcion)}</p>` : ''}
+        <ul class="svc">${r.servicios.map(s=>`<li class="${state.sel.has(s)?'hit':''}" title="${esc(r.detalleServicios[s]||'')}">${esc(s)}</li>`).join('')}</ul>
+        ${r.archivos.length ? `<div class="files">${r.archivos.map(f=>`<a href="${encodeURI(f)}" target="_blank" rel="noopener" title="${esc(f.split('/').pop())}"${/\.ya?ml$/i.test(f)?' download':''}>${etiqueta(f)}</a>`).join('')}</div>` : ''}
+      </article>`).join('')
+      : '<div class="empty">Ningún reto cumple esos criterios. Prueba con «Alguno» o quita algún servicio.</div>';
+  }
+
+  function render(){ renderChips(); renderResults(); writeHash(); }
+
+  $('chips').addEventListener('click', e=>{
+    const b = e.target.closest('.chip'); if(!b) return;
+    const s = b.dataset.s; state.sel.has(s) ? state.sel.delete(s) : state.sel.add(s); render();
+  });
+  document.querySelector('.mode').addEventListener('click', e=>{
+    const b = e.target.closest('button'); if(!b) return; state.mode = b.dataset.mode; render();
+  });
+  $('q').addEventListener('input', e=>{ state.q = e.target.value.trim(); render(); });
+  $('clear').addEventListener('click', ()=>{ state.sel.clear(); state.q=''; $('q').value=''; render(); });
+
+  readHash(); $('q').value = state.q; render();
+})();
+</script>
+</body>
+</html>
