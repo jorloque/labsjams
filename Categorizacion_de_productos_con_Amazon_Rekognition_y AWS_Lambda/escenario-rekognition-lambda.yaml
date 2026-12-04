@@ -1,0 +1,163 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Replica del reto de AWS Jam "Automatizacion de la categorizacion de productos de
+  comercio electronico con Amazon Rekognition y AWS Lambda".
+  Crea un bucket S3, una funcion Lambda que clasifica imagenes con Amazon Rekognition
+  y una tabla DynamoDB donde guarda el resultado.
+  En modo "roto" (por defecto) reproduce los fallos del reto:
+    - Tarea 1: el bucket NO tiene notificacion de eventos hacia la Lambda.
+    - Tarea 2: la Lambda tiene un timeout de 3 s y tarda mas (simula imagenes complejas).
+  Pensada para AWS Academy Learner Lab: no crea roles IAM (usa LabRole) y solo
+  funciona en us-east-1 o us-west-2. Usa un nombre de pila corto y en minusculas
+  (maximo 27 caracteres), porque forma parte del nombre del bucket.
+
+Parameters:
+  ModoEscenario:
+    Type: String
+    Default: roto
+    AllowedValues: [roto, resuelto]
+    Description: >
+      "roto" = estado inicial del reto (sin trigger S3 y timeout de 3 s).
+      "resuelto" = trigger S3 configurado y timeout de 900 s (15 min).
+  RetrasoProcesadoSegundos:
+    Type: Number
+    Default: 5
+    MinValue: 0
+    MaxValue: 60
+    Description: Segundos que la Lambda "tarda" en procesar cada imagen (supera el timeout de 3 s en modo roto)
+  NombreRolLab:
+    Type: String
+    Default: LabRole
+    Description: Rol existente del Learner Lab que usara la Lambda (el lab no permite crear roles)
+
+Conditions:
+  EsResuelto: !Equals [!Ref ModoEscenario, resuelto]
+
+Resources:
+
+  # ---------- Almacenamiento de resultados ----------
+  TablaCategorias:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'product-categorization-${AWS::StackName}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: ProductId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: ProductId
+          KeyType: HASH
+
+  # ---------- Funcion de categorizacion ----------
+  FuncionCategorizacion:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'product-categorization-function-${AWS::StackName}'
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !Sub 'arn:aws:iam::${AWS::AccountId}:role/${NombreRolLab}'
+      MemorySize: 128
+      # Tarea 2: 3 s en modo roto, maximo (900 s) en modo resuelto
+      Timeout: !If [EsResuelto, 900, 3]
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TablaCategorias
+          PROCESSING_DELAY_SECONDS: !Ref RetrasoProcesadoSegundos
+      Code:
+        ZipFile: |
+          import logging
+          import os
+          import time
+          import urllib.parse
+          from datetime import datetime, timezone
+          from decimal import Decimal
+
+          import boto3
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          rekognition = boto3.client("rekognition")
+          table = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+          DELAY = int(os.environ.get("PROCESSING_DELAY_SECONDS", "0"))
+
+
+          def lambda_handler(event, context):
+              for record in event.get("Records", []):
+                  bucket = record["s3"]["bucket"]["name"]
+                  key = urllib.parse.unquote_plus(record["s3"]["object"]["key"])
+                  logger.info("Bucket: %s, Key: %s", bucket, key)
+
+                  # Simula el procesamiento de imagenes "complejas"
+                  time.sleep(DELAY)
+
+                  response = rekognition.detect_labels(
+                      Image={"S3Object": {"Bucket": bucket, "Name": key}},
+                      MaxLabels=10,
+                      MinConfidence=70,
+                  )
+                  labels = response.get("Labels", [])
+                  category = labels[0]["Name"] if labels else "Unknown"
+                  confidence = labels[0]["Confidence"] if labels else 0
+
+                  table.put_item(
+                      Item={
+                          "ProductId": key,
+                          "Category": category,
+                          "Confidence": Decimal(str(round(confidence, 2))),
+                          "Labels": [label["Name"] for label in labels],
+                          "ProcessedAt": datetime.now(timezone.utc).isoformat(),
+                      }
+                  )
+                  logger.info("Producto %s categorizado como %s (%.2f%%)", key, category, confidence)
+
+              return {"statusCode": 200}
+
+  # Permiso para que S3 invoque la Lambda (existe tambien en el reto original)
+  PermisoS3InvocaLambda:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref FuncionCategorizacion
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub 'arn:aws:s3:::product-categorization-${AWS::AccountId}-${AWS::StackName}'
+
+  # ---------- Bucket de imagenes ----------
+  BucketImagenes:
+    Type: AWS::S3::Bucket
+    DependsOn: PermisoS3InvocaLambda
+    Properties:
+      BucketName: !Sub 'product-categorization-${AWS::AccountId}-${AWS::StackName}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      # Tarea 1: en modo roto no hay notificacion de eventos hacia la Lambda
+      NotificationConfiguration: !If
+        - EsResuelto
+        - LambdaConfigurations:
+            - Event: 's3:ObjectCreated:*'
+              Function: !GetAtt FuncionCategorizacion.Arn
+        - !Ref AWS::NoValue
+
+Outputs:
+  Bucket:
+    Description: Sube aqui las imagenes de producto
+    Value: !Ref BucketImagenes
+  Funcion:
+    Description: Funcion Lambda de categorizacion
+    Value: !Ref FuncionCategorizacion
+  Tabla:
+    Description: Tabla DynamoDB con los resultados (Tarea 3)
+    Value: !Ref TablaCategorias
+  GrupoLogs:
+    Description: Logs de la Lambda en CloudWatch
+    Value: !Sub '/aws/lambda/${FuncionCategorizacion}'
+  SolucionCli:
+    Description: Comandos que resuelven las Tareas 1 y 2
+    Value: !Sub >
+      aws s3api put-bucket-notification-configuration --bucket ${BucketImagenes}
+      --notification-configuration '{"LambdaFunctionConfigurations":[{"Events":["s3:ObjectCreated:*"],"LambdaFunctionArn":"${FuncionCategorizacion.Arn}"}]}' ;
+      aws lambda update-function-configuration --function-name ${FuncionCategorizacion} --timeout 900

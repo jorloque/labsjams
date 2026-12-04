@@ -1,0 +1,355 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Replica del reto de AWS Jam "Se da rienda suelta a AWS CI/CD Magic" (AWS CI/CD Magic unleashed).
+  Crea un CodePipeline V2 con 4 etapas: Source (S3) -> Build (CodeBuild) -> DeployToDev (Lambda)
+  -> DeployToProd (Lambda), dos funciones Lambda con alias "live" y el codigo fuente de ejemplo.
+  En modo "roto" (por defecto) reproduce el estado inicial del reto:
+    - Tarea 1: el buildspec busca un texto de ejemplo ("Replace-with-string-to-find").
+    - Tarea 2: no hay aprobacion manual antes de produccion.
+    - Tarea 3: produccion se despliega de golpe (AllAtOnce).
+  En modo "resuelto" lo despliega ya corregido.
+  IMPORTANTE: crea roles IAM y un proyecto de CodeBuild, por lo que NO se puede desplegar en
+  AWS Academy Learner Lab (ver notas en la respuesta). Usar una cuenta de AWS normal.
+
+Parameters:
+  ModoEscenario:
+    Type: String
+    Default: roto
+    AllowedValues: [roto, resuelto]
+    Description: >
+      "roto" = estado inicial del reto. "resuelto" = cadena correcta en el buildspec,
+      aprobacion manual y despliegue canary del 10 % con 2 minutos en produccion.
+  CadenaObligatoria:
+    Type: String
+    Default: The content on this page is owned by exampleorg. Please reachout to us for any queries.
+    Description: Texto que la web debe contener siempre (Tarea 1)
+
+Conditions:
+  EsResuelto: !Equals [!Ref ModoEscenario, resuelto]
+
+Resources:
+
+  # ---------------- Almacenamiento: origen y artefactos ----------------
+  BucketPipeline:
+    Type: AWS::S3::Bucket
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled          # la accion Source de S3 exige versionado
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ---------------- Roles IAM ----------------
+  RolLambdaApp:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  RolSembrador:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: escribir-codigo-fuente
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:DeleteObject, s3:DeleteObjectVersion]
+                Resource: !Sub '${BucketPipeline.Arn}/*'
+              - Effect: Allow
+                Action: [s3:ListBucket, s3:ListBucketVersions]
+                Resource: !GetAtt BucketPipeline.Arn
+
+  RolCodeBuild:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: codebuild-basico
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: '*'
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject]
+                Resource: !Sub '${BucketPipeline.Arn}/*'
+              - Effect: Allow
+                Action: [s3:GetBucketAcl, s3:GetBucketLocation]
+                Resource: !GetAtt BucketPipeline.Arn
+
+  RolPipeline:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codepipeline.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: pipeline-cicd-magic
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject, s3:GetBucketVersioning, s3:GetBucketLocation, s3:ListBucket]
+                Resource:
+                  - !GetAtt BucketPipeline.Arn
+                  - !Sub '${BucketPipeline.Arn}/*'
+              - Effect: Allow
+                Action: [codebuild:StartBuild, codebuild:BatchGetBuilds]
+                Resource: !GetAtt ProyectoBuild.Arn
+              # Permisos de la accion de despliegue de Lambda (documentacion de CodePipeline)
+              - Effect: Allow
+                Action:
+                  - lambda:GetAlias
+                  - lambda:GetFunctionConfiguration
+                  - lambda:GetProvisionedConcurrencyConfig
+                  - lambda:PublishVersion
+                  - lambda:UpdateAlias
+                  - lambda:UpdateFunctionCode
+                Resource:
+                  - !GetAtt LambdaDev.Arn
+                  - !Sub '${LambdaDev.Arn}:*'
+                  - !GetAtt LambdaProd.Arn
+                  - !Sub '${LambdaProd.Arn}:*'
+              - Effect: Allow
+                Action: [cloudwatch:DescribeAlarms]
+                Resource: '*'
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: '*'
+
+  # ---------------- Funciones Lambda (dev y prod) con alias "live" ----------------
+  LambdaDev:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-dev'
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt RolLambdaApp.Arn
+      Code:
+        ZipFile: |
+          def lambda_handler(event, context):
+              return {"statusCode": 200, "body": "TerraTrend Travel - version inicial (dev)"}
+
+  VersionDev:
+    Type: AWS::Lambda::Version
+    Properties:
+      FunctionName: !Ref LambdaDev
+
+  AliasDev:
+    Type: AWS::Lambda::Alias
+    Properties:
+      FunctionName: !Ref LambdaDev
+      FunctionVersion: !GetAtt VersionDev.Version
+      Name: live
+
+  LambdaProd:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-prod'
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt RolLambdaApp.Arn
+      Code:
+        ZipFile: |
+          def lambda_handler(event, context):
+              return {"statusCode": 200, "body": "TerraTrend Travel - version inicial (prod)"}
+
+  VersionProd:
+    Type: AWS::Lambda::Version
+    Properties:
+      FunctionName: !Ref LambdaProd
+
+  AliasProd:
+    Type: AWS::Lambda::Alias
+    Properties:
+      FunctionName: !Ref LambdaProd
+      FunctionVersion: !GetAtt VersionProd.Version
+      Name: live
+
+  # ---------------- Codigo fuente de ejemplo (source.zip con index.py) ----------------
+  FuncionSembradora:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Sube source.zip al bucket al crear la pila y vacia el bucket al borrarla
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 120
+      Role: !GetAtt RolSembrador.Arn
+      Code:
+        ZipFile: |
+          import io
+          import zipfile
+          import boto3
+          import cfnresponse
+
+          s3 = boto3.client("s3")
+
+          def handler(event, context):
+              props = event["ResourceProperties"]
+              bucket = props["Bucket"]
+              try:
+                  if event["RequestType"] in ("Create", "Update"):
+                      buf = io.BytesIO()
+                      with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                          z.writestr("index.py", props["IndexPy"])
+                      s3.put_object(Bucket=bucket, Key=props["Key"], Body=buf.getvalue())
+                  else:  # Delete: vaciar el bucket versionado para que se pueda borrar
+                      paginator = s3.get_paginator("list_object_versions")
+                      for page in paginator.paginate(Bucket=bucket):
+                          objs = [{"Key": v["Key"], "VersionId": v["VersionId"]}
+                                  for v in page.get("Versions", []) + page.get("DeleteMarkers", [])]
+                          if objs:
+                              s3.delete_objects(Bucket=bucket, Delete={"Objects": objs})
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+              except Exception as exc:  # noqa: BLE001
+                  print(exc)
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {"Error": str(exc)})
+
+  CodigoFuente:
+    Type: Custom::CodigoFuente
+    Properties:
+      ServiceToken: !GetAtt FuncionSembradora.Arn
+      Bucket: !Ref BucketPipeline
+      Key: source.zip
+      IndexPy: !Sub |
+        def lambda_handler(event, context):
+            html = (
+                "<html><body><h1>TerraTrend Travel</h1>"
+                "<p>Reserva hoteles y vuelos de lujo en todo el mundo.</p>"
+                "<footer>${CadenaObligatoria}</footer>"
+                "</body></html>"
+            )
+            return {"statusCode": 200, "headers": {"Content-Type": "text/html"}, "body": html}
+
+  # ---------------- CodeBuild: valida que la cadena esta en el codigo ----------------
+  ProyectoBuild:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${AWS::StackName}-MyBuildProject'
+      ServiceRole: !GetAtt RolCodeBuild.Arn
+      Artifacts: {Type: CODEPIPELINE}
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:5.0
+      Source:
+        Type: CODEPIPELINE
+        # Tarea 1: en modo roto el grep busca un texto de ejemplo y el build falla
+        BuildSpec: !Sub
+          - |
+            version: 0.2
+            phases:
+              build:
+                commands:
+                  - zip function.zip index.py
+                  - grep -Fiq "${Cadena}" index.py || exit 1
+            artifacts:
+              files:
+                - '**/*'
+              base-directory: '.'
+          - Cadena: !If [EsResuelto, !Ref CadenaObligatoria, Replace-with-string-to-find]
+
+  # ---------------- CodePipeline V2 ----------------
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    DependsOn: CodigoFuente
+    Properties:
+      Name: !Sub '${AWS::StackName}-MyCodePipeline'
+      PipelineType: V2
+      ExecutionMode: QUEUED
+      RoleArn: !GetAtt RolPipeline.Arn
+      ArtifactStore:
+        Type: S3
+        Location: !Ref BucketPipeline
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: SourceAction
+              ActionTypeId: {Category: Source, Owner: AWS, Provider: S3, Version: '1'}
+              Configuration:
+                S3Bucket: !Ref BucketPipeline
+                S3ObjectKey: source.zip
+                PollForSourceChanges: 'false'
+              OutputArtifacts: [{Name: SourceArtifact}]
+        - Name: Build
+          Actions:
+            - Name: BuildAction
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref ProyectoBuild
+              InputArtifacts: [{Name: SourceArtifact}]
+              OutputArtifacts: [{Name: BuildArtifact}]
+        - Name: DeployToDev
+          Actions:
+            - Name: DeployDevAction
+              ActionTypeId: {Category: Deploy, Owner: AWS, Provider: Lambda, Version: '1'}
+              Configuration:
+                FunctionName: !Ref LambdaDev
+                FunctionAlias: live
+                DeployStrategy: AllAtOnce
+              InputArtifacts: [{Name: BuildArtifact}]
+              RunOrder: 1
+        - Name: DeployToProd
+          # Tarea 2 (aprobacion manual) y Tarea 3 (canary 10 % / 2 min) solo en modo resuelto
+          Actions: !If
+            - EsResuelto
+            - - Name: ManualApproval
+                ActionTypeId: {Category: Approval, Owner: AWS, Provider: Manual, Version: '1'}
+                RunOrder: 1
+              - Name: DeployProdAction
+                ActionTypeId: {Category: Deploy, Owner: AWS, Provider: Lambda, Version: '1'}
+                Configuration:
+                  FunctionName: !Ref LambdaProd
+                  FunctionAlias: live
+                  DeployStrategy: Canary10Percent2Minutes
+                InputArtifacts: [{Name: BuildArtifact}]
+                RunOrder: 2
+            - - Name: DeployProdAction
+                ActionTypeId: {Category: Deploy, Owner: AWS, Provider: Lambda, Version: '1'}
+                Configuration:
+                  FunctionName: !Ref LambdaProd
+                  FunctionAlias: live
+                  DeployStrategy: AllAtOnce
+                InputArtifacts: [{Name: BuildArtifact}]
+                RunOrder: 1
+
+Outputs:
+  Pipeline:
+    Description: Abre la canalizacion en la consola de CodePipeline
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/codesuite/codepipeline/pipelines/${Pipeline}/view?region=${AWS::Region}'
+  ProyectoCodeBuild:
+    Value: !Ref ProyectoBuild
+  BucketOrigen:
+    Description: Sube aqui un nuevo source.zip para lanzar la canalizacion
+    Value: !Ref BucketPipeline
+  LambdaDev:
+    Value: !Ref LambdaDev
+  LambdaProd:
+    Value: !Ref LambdaProd
