@@ -1,5 +1,23 @@
 [
   {
+    "id": "Categorizacion_de_productos_con_Amazon_Rekognition_y AWS_Lambda",
+    "titulo": "Categorizar productos con Rekognition y Lambda",
+    "categoria": "ML / IA",
+    "descripcion": "Cada foto que se sube a S3 dispara una Lambda que la clasifica con IA y guarda la categoría en DynamoDB",
+    "servicios": [
+      "Amazon S3",
+      "AWS Lambda",
+      "Amazon Rekognition",
+      "Amazon DynamoDB"
+    ],
+    "detalleServicios": {},
+    "carpeta": "Categorizacion_de_productos_con_Amazon_Rekognition_y AWS_Lambda",
+    "archivos": [
+      "Categorizacion_de_productos_con_Amazon_Rekognition_y AWS_Lambda/Categorización de productos con Amazon Rekognition y AWS Lambda.pdf",
+      "Categorizacion_de_productos_con_Amazon_Rekognition_y AWS_Lambda/escenario-rekognition-lambda.yaml"
+    ]
+  },
+  {
     "id": "Prepararse_para_fallar",
     "titulo": "Prepararse para fallar",
     "categoria": "Equilibrio de carga",

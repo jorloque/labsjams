@@ -7,10 +7,18 @@ Los .pptx no se suben a GitHub (.gitignore); lo que se publica es retos.js.
 """
 import json
 from pathlib import Path
-from pptx import Presentation
+try:
+    from pptx import Presentation
+except ModuleNotFoundError:
+    raise SystemExit(
+        "Falta la librería python-pptx. Instálala con:\n"
+        "  python3 -m venv .venv && source .venv/bin/activate\n"
+        "  pip install -r requirements.txt"
+    )
 
 RAIZ = Path(__file__).resolve().parent.parent
 MARCA_SERVICIOS = "SERVICIOS AWS"
+IGNORAR = {"venv", "env", "node_modules", "__pycache__", "scripts"}
 
 
 def textos(slide):
@@ -23,22 +31,79 @@ def textos(slide):
     return out
 
 
+# Nombres canónicos: así "S3" y "Amazon S3" son el mismo filtro en la web.
+# Añade aquí los alias que vayan apareciendo en nuevas presentaciones.
+ALIAS = {
+    "ec2": "Amazon EC2",
+    "s3": "Amazon S3",
+    "lambda": "AWS Lambda",
+    "rekognition": "Amazon Rekognition",
+    "dynamodb": "Amazon DynamoDB",
+    "alb": "Elastic Load Balancing (ALB)",
+    "elb": "Elastic Load Balancing (ALB)",
+    "vpc": "Amazon VPC",
+    "iam": "AWS IAM",
+    "cloudformation": "AWS CloudFormation",
+    "cloudwatch": "Amazon CloudWatch",
+    "codepipeline": "AWS CodePipeline",
+    "codebuild": "AWS CodeBuild",
+    "codecommit": "AWS CodeCommit",
+    "codedeploy": "AWS CodeDeploy",
+    "sns": "Amazon SNS",
+    "sqs": "Amazon SQS",
+    "api gateway": "Amazon API Gateway",
+    "rds": "Amazon RDS",
+    "ecs": "Amazon ECS",
+    "ecr": "Amazon ECR",
+    "cloudfront": "Amazon CloudFront",
+}
+
+
+def canonico(nombre: str) -> str:
+    n = " ".join(nombre.split())
+    clave = n.lower()
+    for pref in ("amazon ", "aws "):
+        if clave.startswith(pref):
+            clave = clave[len(pref):]
+    return ALIAS.get(clave, n)
+
+
 def leer_reto(pptx: Path):
-    t = textos(Presentation(pptx).slides[0])
+    prs = Presentation(pptx)
+    if not len(prs.slides):
+        raise ValueError("no tiene diapositivas")
+    t = textos(prs.slides[0])
     servicios, detalle = [], {}
-    if MARCA_SERVICIOS in t:
-        idx = t.index(MARCA_SERVICIOS)
-        cabecera = t[:idx]
-        for linea in t[idx + 1:]:
-            nombre, _, desc = linea.partition("·")
-            nombre = nombre.strip()
+
+    def anadir(nombre, desc=""):
+        nombre = canonico(nombre)
+        if nombre and nombre not in servicios:
             servicios.append(nombre)
-            detalle[nombre] = desc.strip()
+            if desc:
+                detalle[nombre] = desc
+
+    marca = next((i for i, x in enumerate(t) if x.strip().upper() == MARCA_SERVICIOS), None)
+    if marca is not None:
+        # Formato A: "SERVICIOS AWS" y debajo un cuadro por servicio "Servicio · descripción"
+        cabecera = t[:marca]
+        for linea in t[marca + 1:]:
+            nombre, _, desc = linea.partition("·")
+            anadir(nombre.strip(), desc.strip())
     else:
+        # Formato B: una línea "S3 · Lambda · Rekognition · DynamoDB" (la última que haya)
         cabecera = t
+        lineas = [x for x in t[1:] if "·" in x and "\n" not in x.strip()
+                  and not x.upper().startswith("AWS JAM")]
+        if lineas:
+            for nombre in lineas[-1].split("·"):
+                anadir(nombre.strip())
+            cabecera = [x for x in t if x != lineas[-1]]
+
     categoria, titulo, descripcion = "", pptx.stem, ""
     if cabecera and cabecera[0].upper().startswith("AWS JAM"):
-        categoria = cabecera[0].split("·", 1)[-1].strip().capitalize()
+        categoria = cabecera[0].split("·", 1)[-1].strip()
+        if categoria.isupper() and any(len(w) > 3 for w in categoria.split()):
+            categoria = categoria.capitalize()
         cabecera = cabecera[1:]
     if cabecera:
         titulo = " ".join(cabecera[0].split())
@@ -61,8 +126,22 @@ def leer_reto(pptx: Path):
 
 
 def main():
-    retos = [leer_reto(p) for p in sorted(RAIZ.rglob("*.pptx"))
-             if not p.name.startswith("~$")]
+    retos = []
+    for p in sorted(RAIZ.rglob("*.pptx")):
+        rel = p.relative_to(RAIZ)
+        # Saltar carpetas ocultas (.venv, .git…), dependencias y temporales de PowerPoint
+        if any(parte.startswith(".") or parte in IGNORAR for parte in rel.parts[:-1]):
+            continue
+        if p.name.startswith("~$"):
+            continue
+        try:
+            reto = leer_reto(p)
+        except Exception as e:  # presentación vacía o dañada: avisar y seguir
+            print(f"AVISO: se omite {rel}: {e}")
+            continue
+        if not reto["servicios"]:
+            print(f"AVISO: {rel} no tiene servicios en la primera diapositiva")
+        retos.append(reto)
     retos.sort(key=lambda r: r["titulo"].lower())
     datos = json.dumps(retos, ensure_ascii=False, indent=2)
     (RAIZ / "retos.json").write_text(datos + "\n", encoding="utf-8")
