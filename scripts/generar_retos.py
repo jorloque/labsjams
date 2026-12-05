@@ -17,7 +17,7 @@ except ModuleNotFoundError:
     )
 
 RAIZ = Path(__file__).resolve().parent.parent
-MARCA_SERVICIOS = "SERVICIOS AWS"
+MARCAS_SERVICIOS = {"SERVICIOS AWS", "SERVICIOS QUE SE TRABAJAN"}
 IGNORAR = {"venv", "env", "node_modules", "__pycache__", "scripts"}
 
 
@@ -56,6 +56,10 @@ ALIAS = {
     "ecs": "Amazon ECS",
     "ecr": "Amazon ECR",
     "cloudfront": "Amazon CloudFront",
+    "eventbridge": "Amazon EventBridge",
+    "step functions": "AWS Step Functions",
+    "transit gateway": "AWS Transit Gateway",
+    "systems manager": "AWS Systems Manager",
 }
 
 
@@ -82,7 +86,7 @@ def leer_reto(pptx: Path):
             if desc:
                 detalle[nombre] = desc
 
-    marca = next((i for i, x in enumerate(t) if x.strip().upper() == MARCA_SERVICIOS), None)
+    marca = next((i for i, x in enumerate(t) if x.strip().upper() in MARCAS_SERVICIOS), None)
     if marca is not None:
         # Formato A: "SERVICIOS AWS" y debajo un cuadro por servicio "Servicio · descripción"
         cabecera = t[:marca]
@@ -100,10 +104,13 @@ def leer_reto(pptx: Path):
             cabecera = [x for x in t if x != lineas[-1]]
 
     categoria, titulo, descripcion = "", pptx.stem, ""
-    if cabecera and cabecera[0].upper().startswith("AWS JAM"):
-        categoria = cabecera[0].split("·", 1)[-1].strip()
-        if categoria.isupper() and any(len(w) > 3 for w in categoria.split()):
-            categoria = categoria.capitalize()
+    # Antetítulo en mayúsculas ("AWS JAM · REDES", "AWS SKILL BUILDER · ...", "ML / IA"):
+    # no es el título. Si lleva "·", lo que va detrás es la categoría.
+    if len(cabecera) > 1 and cabecera[0].isupper() and "\n" not in cabecera[0].strip():
+        if "·" in cabecera[0] or not cabecera[0].startswith("AWS"):
+            categoria = cabecera[0].split("·", 1)[-1].strip()
+            if categoria.isupper() and any(len(w) > 3 for w in categoria.split()):
+                categoria = categoria.capitalize()
         cabecera = cabecera[1:]
     if cabecera:
         titulo = " ".join(cabecera[0].split())

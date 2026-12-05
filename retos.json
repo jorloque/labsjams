@@ -24,10 +24,18 @@
   },
   {
     "id": "Automatizar el peering entre regiones con Step Functions y Lambda",
-    "titulo": "AUTOMATE INTER-REGION PEERING",
-    "categoria": "",
-    "descripcion": "Automatizar el peering entre regiones con Step Functions y Lambda",
-    "servicios": [],
+    "titulo": "Automatizar el peering entre regiones con Step Functions y Lambda",
+    "categoria": "Redes y automatización",
+    "descripcion": "Una máquina de estados conecta los transit gateways de us-east-1 y us-west-2, espera a que el peering esté listo y añade las rutas",
+    "servicios": [
+      "AWS Step Functions",
+      "AWS Lambda",
+      "AWS Transit Gateway",
+      "AWS CloudFormation",
+      "Amazon VPC",
+      "Amazon S3",
+      "AWS IAM"
+    ],
     "detalleServicios": {},
     "carpeta": "Automatizar el peering entre regiones con Step Functions y Lambda",
     "archivos": [
@@ -36,39 +44,20 @@
     ]
   },
   {
-    "id": "Arquitecturaorientada a eventos con API Gateway, EventBridge Lambda",
-    "titulo": "AWS SKILL BUILDER",
-    "categoria": "",
-    "descripcion": "Arquitectura orientada a eventos: una pizzería serverless",
-    "servicios": [],
-    "detalleServicios": {},
-    "carpeta": "Arquitecturaorientada a eventos con API Gateway, EventBridge Lambda",
-    "archivos": [
-      "Arquitecturaorientada a eventos con API Gateway, EventBridge Lambda/Arquitectura orientada a eventos con API Gateway, EventBridge y Lambda.pdf",
-      "Arquitecturaorientada a eventos con API Gateway, EventBridge Lambda/eda-pizza-academy.yaml"
-    ]
-  },
-  {
     "id": "Categorizacion_de_productos_con_Amazon_Rekognition_y AWS_Lambda",
-    "titulo": "La crisis de la red silenciosa",
-    "categoria": "Redes y seguridad",
-    "descripcion": "Una instancia Windows privada deja de comunicarse con AWS Systems Manager tras una auditoría de red: grupos de seguridad, endpoints de VPC y DNS",
+    "titulo": "Categorizar productos con Rekognition y Lambda",
+    "categoria": "ML / IA",
+    "descripcion": "Cada foto que se sube a S3 dispara una Lambda que la clasifica con IA y guarda la categoría en DynamoDB",
     "servicios": [
-      "Amazon EC2",
-      "Amazon VPC",
-      "AWS Systems Manager",
-      "Grupos de seguridad"
+      "Amazon S3",
+      "AWS Lambda",
+      "Amazon Rekognition",
+      "Amazon DynamoDB"
     ],
-    "detalleServicios": {
-      "Amazon EC2": "bastión y servidor Windows",
-      "Amazon VPC": "endpoints de interfaz",
-      "AWS Systems Manager": "Fleet Manager",
-      "Grupos de seguridad": "RDP y HTTPS 443"
-    },
+    "detalleServicios": {},
     "carpeta": "Categorizacion_de_productos_con_Amazon_Rekognition_y AWS_Lambda",
     "archivos": [
       "Categorizacion_de_productos_con_Amazon_Rekognition_y AWS_Lambda/Categorización de productos con Amazon Rekognition y AWS Lambda.pdf",
-      "Categorizacion_de_productos_con_Amazon_Rekognition_y AWS_Lambda/La crisis de la red silenciosa  -  Reparado.pdf",
       "Categorizacion_de_productos_con_Amazon_Rekognition_y AWS_Lambda/escenario-rekognition-lambda.yaml"
     ]
   },
@@ -118,22 +107,27 @@
     ]
   },
   {
-    "id": "Categorizacion_de_productos_con_Amazon_Rekognition_y AWS_Lambda",
-    "titulo": "ML / IA",
-    "categoria": "",
-    "descripcion": "Categorizar productos con Rekognition y Lambda",
+    "id": "Arquitecturaorientada a eventos con API Gateway, EventBridge Lambda",
+    "titulo": "Pizzería serverless",
+    "categoria": "Arquitectura orientada a eventos",
+    "descripcion": "Un pedido entra por API Gateway, viaja como eventos por EventBridge, lo procesan varias Lambdas y el navegador ve cada paso en tiempo real por WebSocket",
     "servicios": [
-      "Amazon S3",
+      "Amazon API Gateway",
+      "Amazon EventBridge",
       "AWS Lambda",
-      "Amazon Rekognition",
-      "Amazon DynamoDB"
+      "Amazon DynamoDB",
+      "AWS IAM",
+      "Amazon EC2"
     ],
-    "detalleServicios": {},
-    "carpeta": "Categorizacion_de_productos_con_Amazon_Rekognition_y AWS_Lambda",
+    "detalleServicios": {
+      "Amazon API Gateway": "HTTP + WebSocket",
+      "AWS Lambda": "Python 3.12",
+      "Amazon EC2": "web de pruebas"
+    },
+    "carpeta": "Arquitecturaorientada a eventos con API Gateway, EventBridge Lambda",
     "archivos": [
-      "Categorizacion_de_productos_con_Amazon_Rekognition_y AWS_Lambda/Categorización de productos con Amazon Rekognition y AWS Lambda.pdf",
-      "Categorizacion_de_productos_con_Amazon_Rekognition_y AWS_Lambda/La crisis de la red silenciosa  -  Reparado.pdf",
-      "Categorizacion_de_productos_con_Amazon_Rekognition_y AWS_Lambda/escenario-rekognition-lambda.yaml"
+      "Arquitecturaorientada a eventos con API Gateway, EventBridge Lambda/Arquitectura orientada a eventos con API Gateway, EventBridge y Lambda.pdf",
+      "Arquitecturaorientada a eventos con API Gateway, EventBridge Lambda/eda-pizza-academy.yaml"
     ]
   },
   {
