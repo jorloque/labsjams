@@ -81,6 +81,7 @@ window.RETOS = [
     },
     "carpeta": "La_crisis_de_la_red_silenciosa",
     "archivos": [
+      "La_crisis_de_la_red_silenciosa/La crisis de la red silenciosa.pdf",
       "La_crisis_de_la_red_silenciosa/escenario-private-ssm-nodes.yaml"
     ]
   },
