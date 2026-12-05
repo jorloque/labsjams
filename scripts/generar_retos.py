@@ -5,7 +5,9 @@ Uso (desde la raíz del repo):  python3 scripts/generar_retos.py
 Requiere: pip install python-pptx
 Los .pptx no se suben a GitHub (.gitignore); lo que se publica es retos.js.
 """
+import hashlib
 import json
+import re
 from pathlib import Path
 try:
     from pptx import Presentation
@@ -155,6 +157,14 @@ def main():
     (RAIZ / "retos.js").write_text(
         "// Generado por scripts/generar_retos.py. No editar a mano.\n"
         f"window.RETOS = {datos};\n", encoding="utf-8")
+    # Versión en la URL de retos.js: así el navegador no usa una copia antigua de la caché
+    version = hashlib.sha1(datos.encode("utf-8")).hexdigest()[:10]
+    index = RAIZ / "index.html"
+    html = index.read_text(encoding="utf-8")
+    nuevo = re.sub(r'<script src="retos\.js(\?v=[0-9a-f]+)?"></script>',
+                   f'<script src="retos.js?v={version}"></script>', html)
+    if nuevo != html:
+        index.write_text(nuevo, encoding="utf-8")
     print(f"{len(retos)} reto(s) generados")
     for r in retos:
         print(f" - {r['titulo']}: {', '.join(r['servicios'])}")
