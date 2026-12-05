@@ -1,0 +1,876 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Réplica del reto de AWS Jam "Límites de seguridad para su VPC" (vpc-security-boundaries).
+  VPC "Jam" 10.0.0.0/16 con seis subredes (Frontend, Backend y DB en dos zonas)
+  y tres instancias EC2 t3.micro con una app que muestra qué niveles se ven entre sí.
+  ModoEscenario=inicial (por defecto): red plana, el punto de partida del reto.
+  ModoEscenario=resuelto: grupos de seguridad por referencia y tres NACL con sus reglas.
+  Pensada para AWS Academy Learner Lab: no crea recursos IAM (usa LabInstanceProfile),
+  instancias t3.micro y región us-east-1 o us-west-2.
+
+Parameters:
+  ModoEscenario:
+    Type: String
+    Default: inicial
+    AllowedValues: [inicial, resuelto]
+    Description: inicial = punto de partida del reto; resuelto = solución de las tareas 2 a 4.
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  InstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+    Description: Perfil de instancia del Learner Lab (déjalo vacío si no existe).
+
+Conditions:
+  Resuelto: !Equals [!Ref ModoEscenario, resuelto]
+  Inicial: !Equals [!Ref ModoEscenario, inicial]
+  HasProfile: !Not [!Equals [!Ref InstanceProfileName, '']]
+
+Resources:
+  # ---------------- Red ----------------
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: Jam}]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: Jam}]
+
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{Key: Name, Value: Jam-public}]
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{Key: Name, Value: Jam-private}]
+  Frontend1Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: Frontend1}]
+
+  Frontend1RouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Frontend1Subnet
+      RouteTableId: !Ref PublicRouteTable
+  Frontend2Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{Key: Name, Value: Frontend2}]
+
+  Frontend2RouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Frontend2Subnet
+      RouteTableId: !Ref PublicRouteTable
+  Backend1Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: Backend1}]
+
+  Backend1RouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Backend1Subnet
+      RouteTableId: !Ref PrivateRouteTable
+  Backend2Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.3.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{Key: Name, Value: Backend2}]
+
+  Backend2RouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Backend2Subnet
+      RouteTableId: !Ref PrivateRouteTable
+  DB1Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.4.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: DB1}]
+
+  DB1RouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref DB1Subnet
+      RouteTableId: !Ref PrivateRouteTable
+  DB2Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.5.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{Key: Name, Value: DB2}]
+
+  DB2RouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref DB2Subnet
+      RouteTableId: !Ref PrivateRouteTable
+  # ---------------- Grupos de seguridad ----------------
+  # Modo inicial: Backend y Database aceptan HTTP desde toda la VPC (red plana).
+  # Modo resuelto (tarea 2): el origen es el grupo de seguridad del nivel anterior.
+  FrontendSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: Frontend
+      GroupDescription: Frontend
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: All}
+      Tags: [{Key: Name, Value: Frontend}]
+
+  BackendSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: Backend
+      GroupDescription: Backend
+      VpcId: !Ref VPC
+      Tags: [{Key: Name, Value: Backend}]
+
+  DatabaseSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: Database
+      GroupDescription: Database
+      VpcId: !Ref VPC
+      Tags: [{Key: Name, Value: Database}]
+
+  BackendIngressVpc:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Inicial
+    Properties:
+      GroupId: !Ref BackendSG
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      CidrIp: 10.0.0.0/16
+      Description: VPC
+
+  DatabaseIngressVpc:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Inicial
+    Properties:
+      GroupId: !Ref DatabaseSG
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      CidrIp: 10.0.0.0/16
+      Description: VPC
+
+  BackendIngressFromFrontend:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Resuelto
+    Properties:
+      GroupId: !Ref BackendSG
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      SourceSecurityGroupId: !Ref FrontendSG
+      Description: Desde Frontend
+
+  DatabaseIngressFromBackend:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Resuelto
+    Properties:
+      GroupId: !Ref DatabaseSG
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      SourceSecurityGroupId: !Ref BackendSG
+      Description: Desde Backend
+
+  # ---------------- Instancias ----------------
+  FrontendInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref LatestAmiId
+      IamInstanceProfile: !If [HasProfile, !Ref InstanceProfileName, !Ref AWS::NoValue]
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref Frontend1Subnet
+          PrivateIpAddress: 10.0.0.198
+          GroupSet: [!Ref FrontendSG]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          # App de conectividad entre niveles (Python estándar, sin pip ni internet)
+          mkdir -p /opt/jam
+          cat > /opt/jam/app.py <<'EOF'
+          #!/usr/bin/env python3
+          # App de comprobación de conectividad entre niveles (solo librería estándar).
+          # Misma lógica que la app Flask del reto de la Jam:
+          #   /health -> OK          /tiers -> a qué niveles llega esta instancia
+          #   /       -> (Frontend) página con el estado de los tres niveles
+          import json, random, socket, string, urllib.request
+          from concurrent.futures import ThreadPoolExecutor
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          IPS = {"front": "10.0.0.198", "back": "10.0.2.10", "db": "10.0.4.10"}
+          TIER = "front"
+          SESSION_ID = "".join(random.choice(string.ascii_uppercase + string.digits) for _ in range(6))
+          NONE = {"front": False, "back": False, "db": False}
+
+
+          def get(url, timeout):
+              try:
+                  with urllib.request.urlopen(url, timeout=timeout) as r:
+                      return r.status, r.read().decode()
+              except Exception:
+                  return None, None
+
+
+          def health(key):
+              if IPS[key] == IPS[TIER]:
+                  return "itself"
+              code, _ = get("http://%s/health" % IPS[key], 1)
+              return code == 200
+
+
+          def tiers():
+              with ThreadPoolExecutor(3) as ex:
+                  res = dict(zip(IPS, ex.map(health, IPS)))
+              res["tier"] = TIER
+              return res
+
+
+          def remote(key):
+              code, body = get("http://%s/tiers" % IPS[key], 4)
+              return json.loads(body) if code == 200 else dict(NONE)
+
+
+          def color(v):
+              return "red" if v is True else "blue"
+
+
+          def page():
+              with ThreadPoolExecutor(2) as ex:
+                  b, d = ex.map(remote, ["back", "db"])
+              f = tiers()
+              row = lambda name, v: "<p>%s: <span style='color:%s'>%s</span></p>" % (name, color(v), v)
+              return ("<html><head><title>I am Frontend</title>"
+                      "<meta http-equiv='Cache-Control' content='no-cache, no-store, must-revalidate'/></head>"
+                      "<body style='font-family:verdana'><h1>Jam Challenge</h1>Session ID: %s"
+                      "<h3>Frontend can connect to?</h3>%s%s"
+                      "<h3>Backend can connect to?</h3>%s%s"
+                      "<h3>Database can connect to?</h3>%s%s</body></html>") % (
+                  SESSION_ID, row("Backend", f["back"]), row("Database", f["db"]),
+                  row("Frontend", b["front"]), row("Database", b["db"]),
+                  row("Frontend", d["front"]), row("Backend", d["back"]))
+
+
+          class H(BaseHTTPRequestHandler):
+              def send(self, code, body, ctype="text/html"):
+                  data = body.encode()
+                  self.send_response(code)
+                  self.send_header("Content-Type", ctype)
+                  self.send_header("Cache-Control", "no-cache, max-age=0")
+                  self.send_header("Content-Length", str(len(data)))
+                  self.end_headers()
+                  self.wfile.write(data)
+
+              def do_GET(self):
+                  if self.path == "/health":
+                      self.send(200, "OK", "text/plain")
+                  elif self.path == "/tiers":
+                      self.send(200, json.dumps(tiers()), "application/json")
+                  elif self.path == "/session":
+                      self.send(200, SESSION_ID, "text/plain")
+                  elif self.path == "/" and TIER == "front":
+                      self.send(200, page())
+                  else:
+                      self.send(200, "I am %s" % TIER, "text/plain")
+
+              def log_message(self, *a):
+                  pass
+
+
+          if __name__ == "__main__":
+              ThreadingHTTPServer(("0.0.0.0", 80), H).serve_forever()
+          EOF
+          cat > /etc/systemd/system/jam.service <<'EOF'
+          [Unit]
+          Description=Jam tier connectivity app
+          After=network-online.target
+          [Service]
+          ExecStart=/usr/bin/python3 /opt/jam/app.py
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          systemctl daemon-reload
+          systemctl enable --now jam.service
+      Tags:
+        - {Key: Name, Value: Frontend}
+  BackendInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref LatestAmiId
+      IamInstanceProfile: !If [HasProfile, !Ref InstanceProfileName, !Ref AWS::NoValue]
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref Backend1Subnet
+          PrivateIpAddress: 10.0.2.10
+          GroupSet: [!Ref BackendSG]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          # App de conectividad entre niveles (Python estándar, sin pip ni internet)
+          mkdir -p /opt/jam
+          cat > /opt/jam/app.py <<'EOF'
+          #!/usr/bin/env python3
+          # App de comprobación de conectividad entre niveles (solo librería estándar).
+          # Misma lógica que la app Flask del reto de la Jam:
+          #   /health -> OK          /tiers -> a qué niveles llega esta instancia
+          #   /       -> (Frontend) página con el estado de los tres niveles
+          import json, random, socket, string, urllib.request
+          from concurrent.futures import ThreadPoolExecutor
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          IPS = {"front": "10.0.0.198", "back": "10.0.2.10", "db": "10.0.4.10"}
+          TIER = "back"
+          SESSION_ID = "".join(random.choice(string.ascii_uppercase + string.digits) for _ in range(6))
+          NONE = {"front": False, "back": False, "db": False}
+
+
+          def get(url, timeout):
+              try:
+                  with urllib.request.urlopen(url, timeout=timeout) as r:
+                      return r.status, r.read().decode()
+              except Exception:
+                  return None, None
+
+
+          def health(key):
+              if IPS[key] == IPS[TIER]:
+                  return "itself"
+              code, _ = get("http://%s/health" % IPS[key], 1)
+              return code == 200
+
+
+          def tiers():
+              with ThreadPoolExecutor(3) as ex:
+                  res = dict(zip(IPS, ex.map(health, IPS)))
+              res["tier"] = TIER
+              return res
+
+
+          def remote(key):
+              code, body = get("http://%s/tiers" % IPS[key], 4)
+              return json.loads(body) if code == 200 else dict(NONE)
+
+
+          def color(v):
+              return "red" if v is True else "blue"
+
+
+          def page():
+              with ThreadPoolExecutor(2) as ex:
+                  b, d = ex.map(remote, ["back", "db"])
+              f = tiers()
+              row = lambda name, v: "<p>%s: <span style='color:%s'>%s</span></p>" % (name, color(v), v)
+              return ("<html><head><title>I am Frontend</title>"
+                      "<meta http-equiv='Cache-Control' content='no-cache, no-store, must-revalidate'/></head>"
+                      "<body style='font-family:verdana'><h1>Jam Challenge</h1>Session ID: %s"
+                      "<h3>Frontend can connect to?</h3>%s%s"
+                      "<h3>Backend can connect to?</h3>%s%s"
+                      "<h3>Database can connect to?</h3>%s%s</body></html>") % (
+                  SESSION_ID, row("Backend", f["back"]), row("Database", f["db"]),
+                  row("Frontend", b["front"]), row("Database", b["db"]),
+                  row("Frontend", d["front"]), row("Backend", d["back"]))
+
+
+          class H(BaseHTTPRequestHandler):
+              def send(self, code, body, ctype="text/html"):
+                  data = body.encode()
+                  self.send_response(code)
+                  self.send_header("Content-Type", ctype)
+                  self.send_header("Cache-Control", "no-cache, max-age=0")
+                  self.send_header("Content-Length", str(len(data)))
+                  self.end_headers()
+                  self.wfile.write(data)
+
+              def do_GET(self):
+                  if self.path == "/health":
+                      self.send(200, "OK", "text/plain")
+                  elif self.path == "/tiers":
+                      self.send(200, json.dumps(tiers()), "application/json")
+                  elif self.path == "/session":
+                      self.send(200, SESSION_ID, "text/plain")
+                  elif self.path == "/" and TIER == "front":
+                      self.send(200, page())
+                  else:
+                      self.send(200, "I am %s" % TIER, "text/plain")
+
+              def log_message(self, *a):
+                  pass
+
+
+          if __name__ == "__main__":
+              ThreadingHTTPServer(("0.0.0.0", 80), H).serve_forever()
+          EOF
+          cat > /etc/systemd/system/jam.service <<'EOF'
+          [Unit]
+          Description=Jam tier connectivity app
+          After=network-online.target
+          [Service]
+          ExecStart=/usr/bin/python3 /opt/jam/app.py
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          systemctl daemon-reload
+          systemctl enable --now jam.service
+      Tags:
+        - {Key: Name, Value: Backend}
+  DatabaseInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref LatestAmiId
+      IamInstanceProfile: !If [HasProfile, !Ref InstanceProfileName, !Ref AWS::NoValue]
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref DB1Subnet
+          PrivateIpAddress: 10.0.4.10
+          GroupSet: [!Ref DatabaseSG]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          # App de conectividad entre niveles (Python estándar, sin pip ni internet)
+          mkdir -p /opt/jam
+          cat > /opt/jam/app.py <<'EOF'
+          #!/usr/bin/env python3
+          # App de comprobación de conectividad entre niveles (solo librería estándar).
+          # Misma lógica que la app Flask del reto de la Jam:
+          #   /health -> OK          /tiers -> a qué niveles llega esta instancia
+          #   /       -> (Frontend) página con el estado de los tres niveles
+          import json, random, socket, string, urllib.request
+          from concurrent.futures import ThreadPoolExecutor
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          IPS = {"front": "10.0.0.198", "back": "10.0.2.10", "db": "10.0.4.10"}
+          TIER = "db"
+          SESSION_ID = "".join(random.choice(string.ascii_uppercase + string.digits) for _ in range(6))
+          NONE = {"front": False, "back": False, "db": False}
+
+
+          def get(url, timeout):
+              try:
+                  with urllib.request.urlopen(url, timeout=timeout) as r:
+                      return r.status, r.read().decode()
+              except Exception:
+                  return None, None
+
+
+          def health(key):
+              if IPS[key] == IPS[TIER]:
+                  return "itself"
+              code, _ = get("http://%s/health" % IPS[key], 1)
+              return code == 200
+
+
+          def tiers():
+              with ThreadPoolExecutor(3) as ex:
+                  res = dict(zip(IPS, ex.map(health, IPS)))
+              res["tier"] = TIER
+              return res
+
+
+          def remote(key):
+              code, body = get("http://%s/tiers" % IPS[key], 4)
+              return json.loads(body) if code == 200 else dict(NONE)
+
+
+          def color(v):
+              return "red" if v is True else "blue"
+
+
+          def page():
+              with ThreadPoolExecutor(2) as ex:
+                  b, d = ex.map(remote, ["back", "db"])
+              f = tiers()
+              row = lambda name, v: "<p>%s: <span style='color:%s'>%s</span></p>" % (name, color(v), v)
+              return ("<html><head><title>I am Frontend</title>"
+                      "<meta http-equiv='Cache-Control' content='no-cache, no-store, must-revalidate'/></head>"
+                      "<body style='font-family:verdana'><h1>Jam Challenge</h1>Session ID: %s"
+                      "<h3>Frontend can connect to?</h3>%s%s"
+                      "<h3>Backend can connect to?</h3>%s%s"
+                      "<h3>Database can connect to?</h3>%s%s</body></html>") % (
+                  SESSION_ID, row("Backend", f["back"]), row("Database", f["db"]),
+                  row("Frontend", b["front"]), row("Database", b["db"]),
+                  row("Frontend", d["front"]), row("Backend", d["back"]))
+
+
+          class H(BaseHTTPRequestHandler):
+              def send(self, code, body, ctype="text/html"):
+                  data = body.encode()
+                  self.send_response(code)
+                  self.send_header("Content-Type", ctype)
+                  self.send_header("Cache-Control", "no-cache, max-age=0")
+                  self.send_header("Content-Length", str(len(data)))
+                  self.end_headers()
+                  self.wfile.write(data)
+
+              def do_GET(self):
+                  if self.path == "/health":
+                      self.send(200, "OK", "text/plain")
+                  elif self.path == "/tiers":
+                      self.send(200, json.dumps(tiers()), "application/json")
+                  elif self.path == "/session":
+                      self.send(200, SESSION_ID, "text/plain")
+                  elif self.path == "/" and TIER == "front":
+                      self.send(200, page())
+                  else:
+                      self.send(200, "I am %s" % TIER, "text/plain")
+
+              def log_message(self, *a):
+                  pass
+
+
+          if __name__ == "__main__":
+              ThreadingHTTPServer(("0.0.0.0", 80), H).serve_forever()
+          EOF
+          cat > /etc/systemd/system/jam.service <<'EOF'
+          [Unit]
+          Description=Jam tier connectivity app
+          After=network-online.target
+          [Service]
+          ExecStart=/usr/bin/python3 /opt/jam/app.py
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          systemctl daemon-reload
+          systemctl enable --now jam.service
+      Tags:
+        - {Key: Name, Value: Database}
+  FrontendEIP:
+    Type: AWS::EC2::EIP
+    DependsOn: GatewayAttachment
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref FrontendInstance
+      Tags: [{Key: Name, Value: Frontend}]
+
+  # ---------------- Solución: ACL de red (tareas 3 y 4) ----------------
+  FrontendNacl:
+    Type: AWS::EC2::NetworkAcl
+    Condition: Resuelto
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{Key: Name, Value: Frontend}]
+
+  FrOut100:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref FrontendNacl
+      RuleNumber: 100
+      Protocol: -1
+      RuleAction: allow
+      Egress: true
+      CidrBlock: 0.0.0.0/0
+  BackendNacl:
+    Type: AWS::EC2::NetworkAcl
+    Condition: Resuelto
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{Key: Name, Value: Backend}]
+
+  BaOut100:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref BackendNacl
+      RuleNumber: 100
+      Protocol: -1
+      RuleAction: allow
+      Egress: true
+      CidrBlock: 0.0.0.0/0
+  DatabaseNacl:
+    Type: AWS::EC2::NetworkAcl
+    Condition: Resuelto
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{Key: Name, Value: Database}]
+
+  DaOut100:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref DatabaseNacl
+      RuleNumber: 100
+      Protocol: -1
+      RuleAction: allow
+      Egress: true
+      CidrBlock: 0.0.0.0/0
+  Frontend1NaclAssoc:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Condition: Resuelto
+    Properties:
+      SubnetId: !Ref Frontend1Subnet
+      NetworkAclId: !Ref FrontendNacl
+  Frontend2NaclAssoc:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Condition: Resuelto
+    Properties:
+      SubnetId: !Ref Frontend2Subnet
+      NetworkAclId: !Ref FrontendNacl
+  Backend1NaclAssoc:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Condition: Resuelto
+    Properties:
+      SubnetId: !Ref Backend1Subnet
+      NetworkAclId: !Ref BackendNacl
+  Backend2NaclAssoc:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Condition: Resuelto
+    Properties:
+      SubnetId: !Ref Backend2Subnet
+      NetworkAclId: !Ref BackendNacl
+  DB1NaclAssoc:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Condition: Resuelto
+    Properties:
+      SubnetId: !Ref DB1Subnet
+      NetworkAclId: !Ref DatabaseNacl
+  DB2NaclAssoc:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Condition: Resuelto
+    Properties:
+      SubnetId: !Ref DB2Subnet
+      NetworkAclId: !Ref DatabaseNacl
+  FeIn100:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref FrontendNacl
+      RuleNumber: 100
+      Protocol: 6
+      RuleAction: allow
+      Egress: false
+      CidrBlock: 10.0.2.0/24
+      PortRange: {From: 1024, To: 65535}
+  FeIn110:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref FrontendNacl
+      RuleNumber: 110
+      Protocol: 6
+      RuleAction: allow
+      Egress: false
+      CidrBlock: 10.0.3.0/24
+      PortRange: {From: 1024, To: 65535}
+  FeIn120:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref FrontendNacl
+      RuleNumber: 120
+      Protocol: -1
+      RuleAction: deny
+      Egress: false
+      CidrBlock: 10.0.2.0/24
+  FeIn130:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref FrontendNacl
+      RuleNumber: 130
+      Protocol: -1
+      RuleAction: deny
+      Egress: false
+      CidrBlock: 10.0.3.0/24
+  FeIn140:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref FrontendNacl
+      RuleNumber: 140
+      Protocol: -1
+      RuleAction: deny
+      Egress: false
+      CidrBlock: 10.0.4.0/24
+  FeIn150:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref FrontendNacl
+      RuleNumber: 150
+      Protocol: -1
+      RuleAction: deny
+      Egress: false
+      CidrBlock: 10.0.5.0/24
+  FeIn160:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref FrontendNacl
+      RuleNumber: 160
+      Protocol: -1
+      RuleAction: allow
+      Egress: false
+      CidrBlock: 0.0.0.0/0
+  BeIn100:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref BackendNacl
+      RuleNumber: 100
+      Protocol: 6
+      RuleAction: allow
+      Egress: false
+      CidrBlock: 10.0.4.0/24
+      PortRange: {From: 1024, To: 65535}
+  BeIn110:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref BackendNacl
+      RuleNumber: 110
+      Protocol: 6
+      RuleAction: allow
+      Egress: false
+      CidrBlock: 10.0.5.0/24
+      PortRange: {From: 1024, To: 65535}
+  BeIn120:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref BackendNacl
+      RuleNumber: 120
+      Protocol: -1
+      RuleAction: allow
+      Egress: false
+      CidrBlock: 10.0.0.0/24
+  BeIn130:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref BackendNacl
+      RuleNumber: 130
+      Protocol: -1
+      RuleAction: allow
+      Egress: false
+      CidrBlock: 10.0.1.0/24
+  BeIn140:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref BackendNacl
+      RuleNumber: 140
+      Protocol: -1
+      RuleAction: deny
+      Egress: false
+      CidrBlock: 10.0.4.0/24
+  BeIn150:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref BackendNacl
+      RuleNumber: 150
+      Protocol: -1
+      RuleAction: deny
+      Egress: false
+      CidrBlock: 10.0.5.0/24
+  DbIn100:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref DatabaseNacl
+      RuleNumber: 100
+      Protocol: -1
+      RuleAction: allow
+      Egress: false
+      CidrBlock: 10.0.2.0/24
+  DbIn110:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref DatabaseNacl
+      RuleNumber: 110
+      Protocol: -1
+      RuleAction: allow
+      Egress: false
+      CidrBlock: 10.0.3.0/24
+  DbIn120:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref DatabaseNacl
+      RuleNumber: 120
+      Protocol: -1
+      RuleAction: deny
+      Egress: false
+      CidrBlock: 10.0.0.0/24
+  DbIn130:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: Resuelto
+    Properties:
+      NetworkAclId: !Ref DatabaseNacl
+      RuleNumber: 130
+      Protocol: -1
+      RuleAction: deny
+      Egress: false
+      CidrBlock: 10.0.1.0/24
+
+Outputs:
+  VPCID:
+    Value: !Ref VPC
+  PublicSubnet1:
+    Value: !Ref Frontend1Subnet
+  PublicSubnet2:
+    Value: !Ref Frontend2Subnet
+  FrontendSecurityGroup:
+    Value: !Ref FrontendSG
+  BackendSecurityGroup:
+    Value: !Ref BackendSG
+  DatabaseSecurityGroup:
+    Value: !Ref DatabaseSG
+  FrontendPublicIP:
+    Value: !Ref FrontendEIP
+  WebsiteURL:
+    Description: Ábrela con http:// (no https). Tarda 1-2 min tras crear la pila.
+    Value: !Sub 'http://${FrontendEIP}/'

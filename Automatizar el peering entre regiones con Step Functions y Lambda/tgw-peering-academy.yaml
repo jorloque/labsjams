@@ -1,0 +1,370 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Replica del SimuLearn "Automate Inter-Region Peering" para AWS Academy Learner Lab.
+  Peering entre transit gateways de dos regiones, automatizado con Step Functions + Lambda.
+  Se despliega DOS veces con la misma plantilla:
+    1) us-west-2  con Rol=acceptor   -> LabVPC_B (10.2.0.0/16) + Lab-TGW-B
+    2) us-east-1  con Rol=requester  -> LabVPC_A (10.1.0.0/16) + Lab-TGW-A + 4 Lambdas + maquina de estados
+  No crea roles IAM: Lambdas y Step Functions usan LabRole.
+
+Parameters:
+  Rol:
+    Type: String
+    AllowedValues: [requester, acceptor]
+    Description: requester en us-east-1 (origen del peering) / acceptor en us-west-2 (acepta el peering)
+  RequesterCidr:
+    Type: String
+    Default: 10.1.0.0/16
+  AcceptorCidr:
+    Type: String
+    Default: 10.2.0.0/16
+  AcceptorRegion:
+    Type: String
+    Default: us-west-2
+    AllowedValues: [us-west-2, us-east-1]
+    Description: Region donde se desplego la pila acceptor (solo se usa con Rol=requester)
+  RutasEnAmbosLados:
+    Type: String
+    AllowedValues: ['false', 'true']
+    Default: 'false'
+    Description: "false = como el Practice (modify-transit-gateway-requester-routes); true = solucion del DIY (diy-modify-transit-gateway-all-routes)"
+  LabRoleName:
+    Type: String
+    Default: LabRole
+
+Conditions:
+  EsRequester: !Equals [!Ref Rol, requester]
+  UsaTodasLasRutas: !Equals [!Ref RutasEnAmbosLados, 'true']
+
+Resources:
+  # ------------------------------------------------------------------
+  # RED: una VPC y un transit gateway por region (lo que el lab da hecho)
+  # ------------------------------------------------------------------
+  LabVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !If [EsRequester, !Ref RequesterCidr, !Ref AcceptorCidr]
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !If [EsRequester, LabVPC_A, LabVPC_B]
+
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref LabVPC
+      CidrBlock: !Select [0, !Cidr [!GetAtt LabVPC.CidrBlock, 4, 8]]
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !If [EsRequester, LabSubnet_A, LabSubnet_B]
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref LabVPC
+      Tags:
+        - Key: Name
+          Value: !If [EsRequester, LabRT_A, LabRT_B]
+
+  PrivateSubnetRouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet
+      RouteTableId: !Ref PrivateRouteTable
+
+  TransitGateway:
+    Type: AWS::EC2::TransitGateway
+    Properties:
+      Description: !If [EsRequester, Lab TGW requester, Lab TGW acceptor]
+      AmazonSideAsn: !If [EsRequester, 64512, 65000]
+      DefaultRouteTableAssociation: enable
+      DefaultRouteTablePropagation: enable
+      DnsSupport: enable
+      Tags:
+        - Key: Name
+          Value: !If [EsRequester, Lab-TGW-A, Lab-TGW-B]
+
+  VpcAttachment:
+    Type: AWS::EC2::TransitGatewayVpcAttachment
+    Properties:
+      TransitGatewayId: !Ref TransitGateway
+      VpcId: !Ref LabVPC
+      SubnetIds: [!Ref PrivateSubnet]
+      Tags:
+        - Key: Name
+          Value: !If [EsRequester, VPC-A-TGW-Attachment, VPC-B-TGW-Attachment]
+
+  # La VPC envia al TGW el trafico destinado a la otra region
+  RouteToOtherRegion:
+    Type: AWS::EC2::Route
+    DependsOn: VpcAttachment
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: !If [EsRequester, !Ref AcceptorCidr, !Ref RequesterCidr]
+      TransitGatewayId: !Ref TransitGateway
+
+  # ------------------------------------------------------------------
+  # AUTOMATIZACION (solo en la region requester)
+  # ------------------------------------------------------------------
+  PeerTransitGatewayFunction:
+    Type: AWS::Lambda::Function
+    Condition: EsRequester
+    Properties:
+      FunctionName: peer-transit-gateway
+      Description: Crea el peering entre el TGW requester y el TGW acceptor
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 120
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      Environment:
+        Variables:
+          REQUESTER_TGW_NAME: Lab-TGW-A
+          ACCEPTOR_TGW_NAME: Lab-TGW-B
+          ACCEPTOR_REGION: !Ref AcceptorRegion
+      Code:
+        ZipFile: |
+          import os, boto3
+          REQ = os.environ['AWS_REGION']; ACC = os.environ['ACCEPTOR_REGION']
+          ec2_req = boto3.client('ec2', region_name=REQ)
+          ec2_acc = boto3.client('ec2', region_name=ACC)
+          sts = boto3.client('sts')
+
+          def tgw_id(client, name):
+              r = client.describe_transit_gateways(Filters=[
+                  {'Name': 'tag:Name', 'Values': [name]},
+                  {'Name': 'state', 'Values': ['available']}])
+              return r['TransitGateways'][0]['TransitGatewayId']
+
+          def lambda_handler(event, context):
+              req_tgw = tgw_id(ec2_req, os.environ['REQUESTER_TGW_NAME'])
+              acc_tgw = tgw_id(ec2_acc, os.environ['ACCEPTOR_TGW_NAME'])
+              # Si ya existe un peering activo o en curso, se reutiliza (la ejecucion es idempotente)
+              existing = ec2_req.describe_transit_gateway_peering_attachments(Filters=[
+                  {'Name': 'transit-gateway-id', 'Values': [req_tgw]},
+                  {'Name': 'state', 'Values': ['initiatingRequest', 'pendingAcceptance', 'pending', 'available']}])
+              if existing['TransitGatewayPeeringAttachments']:
+                  att = existing['TransitGatewayPeeringAttachments'][0]
+              else:
+                  att = ec2_req.create_transit_gateway_peering_attachment(
+                      TransitGatewayId=req_tgw, PeerTransitGatewayId=acc_tgw,
+                      PeerAccountId=sts.get_caller_identity()['Account'], PeerRegion=ACC,
+                      TagSpecifications=[{'ResourceType': 'transit-gateway-attachment',
+                                          'Tags': [{'Key': 'Name', 'Value': 'Lab-TGW-Peering'}]}]
+                  )['TransitGatewayPeeringAttachment']
+              return {'attachmentId': att['TransitGatewayAttachmentId'], 'status': att['State'],
+                      'requesterTgw': req_tgw, 'acceptorTgw': acc_tgw}
+
+  GetPeeringStatusFunction:
+    Type: AWS::Lambda::Function
+    Condition: EsRequester
+    Properties:
+      FunctionName: get-transit-gateway-peering-status
+      Description: Devuelve el estado del peering y lo acepta en la region acceptor cuando toca
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 60
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      Environment:
+        Variables:
+          REQUESTER_TGW_NAME: Lab-TGW-A
+          ACCEPTOR_REGION: !Ref AcceptorRegion
+      Code:
+        ZipFile: |
+          import os, boto3
+          REQ = os.environ['AWS_REGION']; ACC = os.environ['ACCEPTOR_REGION']
+          ec2_req = boto3.client('ec2', region_name=REQ)
+          ec2_acc = boto3.client('ec2', region_name=ACC)
+
+          def lambda_handler(event, context):
+              tgw = ec2_req.describe_transit_gateways(Filters=[
+                  {'Name': 'tag:Name', 'Values': [os.environ['REQUESTER_TGW_NAME']]},
+                  {'Name': 'state', 'Values': ['available']}])['TransitGateways'][0]['TransitGatewayId']
+              atts = ec2_req.describe_transit_gateway_peering_attachments(Filters=[
+                  {'Name': 'transit-gateway-id', 'Values': [tgw]},
+                  {'Name': 'state', 'Values': ['initiatingRequest', 'pendingAcceptance', 'pending', 'available']}
+              ])['TransitGatewayPeeringAttachments']
+              if not atts:
+                  return {'status': 'not-found'}
+              att = atts[0]; att_id = att['TransitGatewayAttachmentId']
+              if att['State'] == 'pendingAcceptance':
+                  # La region acceptor acepta la solicitud
+                  ec2_acc.accept_transit_gateway_peering_attachment(TransitGatewayAttachmentId=att_id)
+              return {'attachmentId': att_id, 'status': att['State']}
+
+  # Funcion comun para anadir rutas estaticas al peering en la tabla por defecto de un TGW
+  ModifyRequesterRoutesFunction:
+    Type: AWS::Lambda::Function
+    Condition: EsRequester
+    Properties:
+      FunctionName: modify-transit-gateway-requester-routes
+      Description: Anade la ruta hacia la VPC acceptor solo en el TGW requester (Practice)
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 60
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      Environment:
+        Variables:
+          REQUESTER_TGW_NAME: Lab-TGW-A
+          ACCEPTOR_TGW_NAME: Lab-TGW-B
+          ACCEPTOR_REGION: !Ref AcceptorRegion
+          REQUESTER_CIDR: !Ref RequesterCidr
+          ACCEPTOR_CIDR: !Ref AcceptorCidr
+          BOTH_SIDES: 'false'
+      Code:
+        ZipFile: |
+          import os, boto3
+          from botocore.exceptions import ClientError
+          REQ = os.environ['AWS_REGION']; ACC = os.environ['ACCEPTOR_REGION']
+
+          def tgw(client, name):
+              return client.describe_transit_gateways(Filters=[
+                  {'Name': 'tag:Name', 'Values': [name]},
+                  {'Name': 'state', 'Values': ['available']}])['TransitGateways'][0]
+
+          def add_route(client, rtb, cidr, att):
+              try:
+                  client.create_transit_gateway_route(DestinationCidrBlock=cidr,
+                      TransitGatewayRouteTableId=rtb, TransitGatewayAttachmentId=att)
+              except ClientError as e:
+                  if 'RouteAlreadyExists' not in str(e):
+                      raise
+                  client.replace_transit_gateway_route(DestinationCidrBlock=cidr,
+                      TransitGatewayRouteTableId=rtb, TransitGatewayAttachmentId=att)
+              return {'routeTable': rtb, 'cidr': cidr, 'attachment': att}
+
+          def lambda_handler(event, context):
+              ec2_req = boto3.client('ec2', region_name=REQ)
+              ec2_acc = boto3.client('ec2', region_name=ACC)
+              t_req = tgw(ec2_req, os.environ['REQUESTER_TGW_NAME'])
+              att = ec2_req.describe_transit_gateway_peering_attachments(Filters=[
+                  {'Name': 'transit-gateway-id', 'Values': [t_req['TransitGatewayId']]},
+                  {'Name': 'state', 'Values': ['available']}])['TransitGatewayPeeringAttachments'][0]
+              att_id = att['TransitGatewayAttachmentId']
+              done = [add_route(ec2_req, t_req['Options']['AssociationDefaultRouteTableId'],
+                                os.environ['ACCEPTOR_CIDR'], att_id)]
+              if os.environ.get('BOTH_SIDES') == 'true':
+                  t_acc = tgw(ec2_acc, os.environ['ACCEPTOR_TGW_NAME'])
+                  done.append(add_route(ec2_acc, t_acc['Options']['AssociationDefaultRouteTableId'],
+                                        os.environ['REQUESTER_CIDR'], att_id))
+              return {'status': 'routes-added', 'routes': done}
+
+  ModifyAllRoutesFunction:
+    Type: AWS::Lambda::Function
+    Condition: EsRequester
+    Properties:
+      FunctionName: diy-modify-transit-gateway-all-routes
+      Description: Anade rutas en los TGW de las dos regiones (solucion del DIY)
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 60
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      Environment:
+        Variables:
+          REQUESTER_TGW_NAME: Lab-TGW-A
+          ACCEPTOR_TGW_NAME: Lab-TGW-B
+          ACCEPTOR_REGION: !Ref AcceptorRegion
+          REQUESTER_CIDR: !Ref RequesterCidr
+          ACCEPTOR_CIDR: !Ref AcceptorCidr
+          BOTH_SIDES: 'true'
+      Code:
+        ZipFile: |
+          import os, boto3
+          from botocore.exceptions import ClientError
+          REQ = os.environ['AWS_REGION']; ACC = os.environ['ACCEPTOR_REGION']
+
+          def tgw(client, name):
+              return client.describe_transit_gateways(Filters=[
+                  {'Name': 'tag:Name', 'Values': [name]},
+                  {'Name': 'state', 'Values': ['available']}])['TransitGateways'][0]
+
+          def add_route(client, rtb, cidr, att):
+              try:
+                  client.create_transit_gateway_route(DestinationCidrBlock=cidr,
+                      TransitGatewayRouteTableId=rtb, TransitGatewayAttachmentId=att)
+              except ClientError as e:
+                  if 'RouteAlreadyExists' not in str(e):
+                      raise
+                  client.replace_transit_gateway_route(DestinationCidrBlock=cidr,
+                      TransitGatewayRouteTableId=rtb, TransitGatewayAttachmentId=att)
+              return {'routeTable': rtb, 'cidr': cidr, 'attachment': att}
+
+          def lambda_handler(event, context):
+              ec2_req = boto3.client('ec2', region_name=REQ)
+              ec2_acc = boto3.client('ec2', region_name=ACC)
+              t_req = tgw(ec2_req, os.environ['REQUESTER_TGW_NAME'])
+              att = ec2_req.describe_transit_gateway_peering_attachments(Filters=[
+                  {'Name': 'transit-gateway-id', 'Values': [t_req['TransitGatewayId']]},
+                  {'Name': 'state', 'Values': ['available']}])['TransitGatewayPeeringAttachments'][0]
+              att_id = att['TransitGatewayAttachmentId']
+              done = [add_route(ec2_req, t_req['Options']['AssociationDefaultRouteTableId'],
+                                os.environ['ACCEPTOR_CIDR'], att_id)]
+              if os.environ.get('BOTH_SIDES') == 'true':
+                  t_acc = tgw(ec2_acc, os.environ['ACCEPTOR_TGW_NAME'])
+                  done.append(add_route(ec2_acc, t_acc['Options']['AssociationDefaultRouteTableId'],
+                                        os.environ['REQUESTER_CIDR'], att_id))
+              return {'status': 'routes-added', 'routes': done}
+
+
+  TransitGatewayAutomationStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Condition: EsRequester
+    Properties:
+      StateMachineName: transit-gateway-automation-step-function
+      RoleArn: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      DefinitionSubstitutions:
+        PeerFn: !GetAtt PeerTransitGatewayFunction.Arn
+        StatusFn: !GetAtt GetPeeringStatusFunction.Arn
+        RoutesFn: !If [UsaTodasLasRutas, !GetAtt ModifyAllRoutesFunction.Arn, !GetAtt ModifyRequesterRoutesFunction.Arn]
+      Definition:
+        Comment: Automatiza el peering entre transit gateways de dos regiones
+        QueryLanguage: JSONPath
+        StartAt: TransitGatewayPeering
+        States:
+          TransitGatewayPeering:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${PeerFn}
+              Payload:
+                Input.$: $
+            Next: Wait 1 minute
+          Wait 1 minute:
+            Type: Wait
+            Seconds: 60
+            Next: Get Status
+          Get Status:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${StatusFn}
+              Payload:
+                Input.$: $
+            Next: Job Complete?
+          Job Complete?:
+            Type: Choice
+            Choices:
+              - Variable: $.Payload.status
+                StringEquals: available
+                Next: Modify transit-gateway route tables
+            Default: Wait 1 minute
+          Modify transit-gateway route tables:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${RoutesFn}
+              Payload:
+                Input.$: $
+            ResultPath: $.result
+            End: true
+
+Outputs:
+  VpcId:
+    Value: !Ref LabVPC
+  TransitGatewayId:
+    Value: !Ref TransitGateway
+  StateMachineArn:
+    Condition: EsRequester
+    Description: Ejecutala (Start execution) cuando esten desplegadas las dos pilas
+    Value: !Ref TransitGatewayAutomationStateMachine

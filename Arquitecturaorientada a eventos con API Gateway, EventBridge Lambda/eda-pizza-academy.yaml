@@ -1,0 +1,446 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Event-Driven Architecture (pizzeria) con API Gateway (HTTP + WebSocket),
+  Amazon EventBridge, AWS Lambda y DynamoDB. Replica del Learner Lab
+  "Event Driven Architecture with Amazon API Gateway, Amazon EventBridge and AWS Lambda"
+  adaptada a AWS Academy Learner Lab (usa LabRole, no crea roles IAM).
+  Modo=inicio      -> solo lo que el lab da preparado (tabla DynamoDB + servidor web de pruebas).
+                     El alumnado crea a mano Lambdas, bus, reglas y APIs siguiendo la presentacion.
+  Modo=completo    -> despliega toda la arquitectura ya resuelta (solucion del profesor).
+
+Parameters:
+  Modo:
+    Type: String
+    AllowedValues: [inicio, completo]
+    Default: inicio
+    Description: "inicio = punto de partida para el alumnado; completo = arquitectura terminada"
+  LabRoleName:
+    Type: String
+    Default: LabRole
+    Description: Rol de AWS Academy que usan Lambda, EventBridge y API Gateway (no se pueden crear roles en Academy)
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.nano, t3.micro, t3.small]
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Conditions:
+  EsCompleto: !Equals [!Ref Modo, completo]
+
+Resources:
+  # ------------------------------------------------------------------
+  # PUNTO DE PARTIDA (lo que el lab entrega ya creado)
+  # ------------------------------------------------------------------
+  ConnectionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: websocket_connections
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: order_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: order_id
+          KeyType: HASH
+
+  WebServerSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTP para la web de pruebas de la pizzeria
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+  WebServer:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      SecurityGroupIds: [!GetAtt WebServerSG.GroupId]
+      Tags:
+        - Key: Name
+          Value: web-server
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          dnf install -y httpd
+          cat > /var/www/html/index.html <<'HTML'
+          <!doctype html>
+          <html lang="es"><head><meta charset="utf-8"><title>Pizzeria EDA</title>
+          <style>
+           body{font-family:Arial,sans-serif;background:#f6f4ef;color:#0f1b2d;max-width:900px;margin:40px auto;padding:0 20px}
+           label{display:block;font-weight:bold;margin-top:14px}
+           input{width:100%;padding:8px;font-family:monospace}
+           button{margin-top:18px;background:#F29D38;border:0;font-weight:bold;font-size:17px;padding:12px 26px;border-radius:8px;cursor:pointer}
+           pre{background:#0f1b2d;color:#e8edf5;padding:16px;border-radius:8px;min-height:220px;white-space:pre-wrap}
+          </style></head><body>
+          <h1>Pizzeria EDA - web de pruebas</h1>
+          <label>API URL (Invoke URL de lab_http_api)</label><input id="api" placeholder="https://xxxx.execute-api.us-east-1.amazonaws.com/">
+          <label>WebSocket URL (stage production de lab_websocket_api)</label><input id="ws" placeholder="wss://yyyy.execute-api.us-east-1.amazonaws.com/production/">
+          <button id="go">Order Pizza</button>
+          <h3>Events</h3><pre id="ev"></pre>
+          <script>
+           var ev=document.getElementById('ev');
+           function log(s){ev.textContent+=new Date().toLocaleTimeString()+'  '+s+'\n';}
+           document.getElementById('go').onclick=function(){
+             var oid='order-'+Math.floor(Math.random()*1000000);
+             var sock=new WebSocket(document.getElementById('ws').value+'?order_id='+oid);
+             sock.onmessage=function(e){var m=JSON.parse(e.data);log('<- '+m.item.eventtype+'  '+e.data);};
+             sock.onopen=function(){
+               log('[ws] conectado, order_id='+oid);
+               fetch(document.getElementById('api').value,{method:'POST',headers:{'Content-Type':'application/json'},
+                 body:JSON.stringify({item:{order_id:oid,eventtype:'make_pizza',pizza:'margherita'}})})
+               .then(function(r){return r.text().then(function(t){log('-> POST HTTP '+r.status+' '+t);});})
+               .catch(function(e){log('ERROR '+e);});
+             };
+             sock.onerror=function(){log('ERROR en el WebSocket');};
+           };
+          </script></body></html>
+          HTML
+          systemctl enable --now httpd
+
+  # ------------------------------------------------------------------
+  # SOLUCION (solo con Modo=completo)
+  # ------------------------------------------------------------------
+  EventBus:
+    Type: AWS::Events::EventBus
+    Condition: EsCompleto
+    Properties:
+      Name: lab_event_bus
+
+  MakePizzaFunction:
+    Type: AWS::Lambda::Function
+    Condition: EsCompleto
+    Properties:
+      FunctionName: make_pizza
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      Environment:
+        Variables:
+          EVENT_BUS: !Ref EventBus
+      Code:
+        ZipFile: |
+          import json, os, boto3
+          from botocore.exceptions import ClientError
+          client = boto3.client('events')
+          def lambda_handler(event, context):
+              try:
+                  detail = event["detail"]
+                  detail["item"]["eventtype"] = "cook_pizza"
+                  print(client.put_events(Entries=[{'DetailType': 'eventtype', 'Detail': json.dumps(detail),
+                      'EventBusName': os.environ.get('EVENT_BUS'), 'Source': "make_pizza"}]))
+              except ClientError as err:
+                  print(err)
+
+  CookPizzaFunction:
+    Type: AWS::Lambda::Function
+    Condition: EsCompleto
+    Properties:
+      FunctionName: cook_pizza
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      Environment:
+        Variables:
+          EVENT_BUS: !Ref EventBus
+      Code:
+        ZipFile: |
+          import json, os, boto3
+          from botocore.exceptions import ClientError
+          client = boto3.client('events')
+          def lambda_handler(event, context):
+              try:
+                  detail = event["detail"]
+                  detail["item"]["eventtype"] = "deliver_pizza"
+                  print(client.put_events(Entries=[{'DetailType': 'eventtype', 'Detail': json.dumps(detail),
+                      'EventBusName': os.environ.get('EVENT_BUS'), 'Source': "cook_pizza"}]))
+              except ClientError as err:
+                  print(err)
+
+  DeliverPizzaFunction:
+    Type: AWS::Lambda::Function
+    Condition: EsCompleto
+    Properties:
+      FunctionName: deliver_pizza
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      Environment:
+        Variables:
+          EVENT_BUS: !Ref EventBus
+      Code:
+        ZipFile: |
+          import json, os, boto3
+          from botocore.exceptions import ClientError
+          client = boto3.client('events')
+          def lambda_handler(event, context):
+              try:
+                  detail = event["detail"]
+                  detail["item"]["eventtype"] = "delivered"
+                  print(client.put_events(Entries=[{'DetailType': 'eventtype', 'Detail': json.dumps(detail),
+                      'EventBusName': os.environ.get('EVENT_BUS'), 'Source': "deliver_pizza"}]))
+              except ClientError as err:
+                  print(err)
+
+  WebsocketConnectFunction:
+    Type: AWS::Lambda::Function
+    Condition: EsCompleto
+    Properties:
+      FunctionName: websocket_connect
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      Environment:
+        Variables:
+          TABLENAME: !Ref ConnectionsTable
+      Code:
+        ZipFile: |
+          import os, boto3
+          from botocore.exceptions import ClientError
+          table = boto3.resource('dynamodb').Table(os.environ.get('TABLENAME'))
+          def lambda_handler(event, context):
+              try:
+                  table.put_item(Item={'order_id': event['queryStringParameters']['order_id'],
+                                       'connection_id': event["requestContext"]["connectionId"]})
+                  return {"statusCode": 200, "headers": {"Content-Type": "application/json"}}
+              except ClientError as err:
+                  print(err)
+
+  ReceiveEventsFunction:
+    Type: AWS::Lambda::Function
+    Condition: EsCompleto
+    Properties:
+      FunctionName: receive_events
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      Environment:
+        Variables:
+          TABLENAME: !Ref ConnectionsTable
+          APIGW_ENDPOINT: !Sub https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/production/
+      Code:
+        ZipFile: |
+          import json, os, boto3
+          from botocore.exceptions import ClientError
+          table = boto3.resource('dynamodb').Table(os.environ.get('TABLENAME'))
+          management = boto3.client('apigatewaymanagementapi', endpoint_url=os.getenv('APIGW_ENDPOINT'))
+          def lambda_handler(event, context):
+              try:
+                  item = table.get_item(Key={'order_id': event["detail"]['item']['order_id']})["Item"]
+                  management.post_to_connection(Data=json.dumps(event["detail"]),
+                                                ConnectionId=item["connection_id"])
+              except ClientError as err:
+                  print(err)
+
+  # --- Reglas de EventBridge (una por paso + una que lo escucha todo) ---
+  MakePizzaRule:
+    Type: AWS::Events::Rule
+    Condition: EsCompleto
+    Properties:
+      Name: lab_make_pizza_rule
+      EventBusName: !Ref EventBus
+      EventPattern:
+        detail:
+          item:
+            eventtype: [make_pizza]
+      Targets:
+        - Id: make_pizza
+          Arn: !GetAtt MakePizzaFunction.Arn
+
+  CookPizzaRule:
+    Type: AWS::Events::Rule
+    Condition: EsCompleto
+    Properties:
+      Name: lab_cook_pizza_rule
+      EventBusName: !Ref EventBus
+      EventPattern:
+        detail:
+          item:
+            eventtype: [cook_pizza]
+      Targets:
+        - Id: cook_pizza
+          Arn: !GetAtt CookPizzaFunction.Arn
+
+  DeliverPizzaRule:
+    Type: AWS::Events::Rule
+    Condition: EsCompleto
+    Properties:
+      Name: lab_deliver_pizza_rule
+      EventBusName: !Ref EventBus
+      EventPattern:
+        detail:
+          item:
+            eventtype: [deliver_pizza]
+      Targets:
+        - Id: deliver_pizza
+          Arn: !GetAtt DeliverPizzaFunction.Arn
+
+  ReceiveEventsRule:
+    Type: AWS::Events::Rule
+    Condition: EsCompleto
+    Properties:
+      Name: lab_receive_events_rule
+      EventBusName: !Ref EventBus
+      EventPattern:
+        detail:
+          item:
+            eventtype: [make_pizza, cook_pizza, deliver_pizza]
+      Targets:
+        - Id: receive_events
+          Arn: !GetAtt ReceiveEventsFunction.Arn
+
+  # Permisos basados en recurso (equivalen a desmarcar "Use execution role")
+  MakePizzaPermission:
+    Type: AWS::Lambda::Permission
+    Condition: EsCompleto
+    Properties:
+      FunctionName: !Ref MakePizzaFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt MakePizzaRule.Arn
+
+  CookPizzaPermission:
+    Type: AWS::Lambda::Permission
+    Condition: EsCompleto
+    Properties:
+      FunctionName: !Ref CookPizzaFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt CookPizzaRule.Arn
+
+  DeliverPizzaPermission:
+    Type: AWS::Lambda::Permission
+    Condition: EsCompleto
+    Properties:
+      FunctionName: !Ref DeliverPizzaFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DeliverPizzaRule.Arn
+
+  ReceiveEventsPermission:
+    Type: AWS::Lambda::Permission
+    Condition: EsCompleto
+    Properties:
+      FunctionName: !Ref ReceiveEventsFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ReceiveEventsRule.Arn
+
+  # --- HTTP API -> EventBridge PutEvents ---
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Condition: EsCompleto
+    Properties:
+      Name: lab_http_api
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: ['*']
+        AllowMethods: [POST]
+        AllowHeaders: ['*']
+
+  HttpEventBridgeIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Condition: EsCompleto
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationSubtype: EventBridge-PutEvents
+      PayloadFormatVersion: '1.0'
+      CredentialsArn: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      RequestParameters:
+        Detail: $request.body
+        DetailType: eventtype
+        Source: lab_http_api
+        EventBusName: !GetAtt EventBus.Arn
+        Region: !Ref AWS::Region
+
+  HttpPostRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Condition: EsCompleto
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /
+      Target: !Sub integrations/${HttpEventBridgeIntegration}
+
+  HttpDefaultStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Condition: EsCompleto
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+
+  # --- WebSocket API ($connect -> websocket_connect) ---
+  WebSocketApi:
+    Type: AWS::ApiGatewayV2::Api
+    Condition: EsCompleto
+    Properties:
+      Name: lab_websocket_api
+      ProtocolType: WEBSOCKET
+      RouteSelectionExpression: $request.body.action
+
+  WsConnectIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Condition: EsCompleto
+    Properties:
+      ApiId: !Ref WebSocketApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WebsocketConnectFunction.Arn}/invocations
+
+  WsConnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Condition: EsCompleto
+    Properties:
+      ApiId: !Ref WebSocketApi
+      RouteKey: $connect
+      Target: !Sub integrations/${WsConnectIntegration}
+
+  WsDeployment:
+    Type: AWS::ApiGatewayV2::Deployment
+    Condition: EsCompleto
+    DependsOn: WsConnectRoute
+    Properties:
+      ApiId: !Ref WebSocketApi
+
+  WsProductionStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Condition: EsCompleto
+    Properties:
+      ApiId: !Ref WebSocketApi
+      StageName: production
+      DeploymentId: !Ref WsDeployment
+
+  WsConnectPermission:
+    Type: AWS::Lambda::Permission
+    Condition: EsCompleto
+    Properties:
+      FunctionName: !Ref WebsocketConnectFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*/$connect
+
+Outputs:
+  WebServerURL:
+    Description: Web de pruebas (pega aqui la API URL y la WebSocket URL y pulsa Order Pizza)
+    Value: !Sub http://${WebServer.PublicIp}
+  LabRoleArn:
+    Description: "Usalo como rol de las Lambdas y como 'Invocation role' de la integracion HTTP (sustituye a lab_apigw_role y lab_lambda_*)"
+    Value: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+  DynamoDBTable:
+    Value: !Ref ConnectionsTable
+  EventBusArn:
+    Condition: EsCompleto
+    Value: !GetAtt EventBus.Arn
+  HttpApiInvokeURL:
+    Condition: EsCompleto
+    Description: API URL para la web de pruebas
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/
+  WebSocketURL:
+    Condition: EsCompleto
+    Description: WebSocket URL para la web de pruebas
+    Value: !Sub wss://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/production/

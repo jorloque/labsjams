@@ -1,0 +1,260 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Afina mi DynamoDB - version adaptada a AWS Academy Learner Lab.
+  Crea la tabla GameScores con partidas de ejemplo, la politica inicial game-users-policy
+  (dynamodb:* sobre la tabla) y la Lambda GameApp, que hace de aplicacion del juego:
+  lee la politica que le indiques, sustituye ${www.amazon.com:user_id} por el jugador,
+  asume LabRole con esa politica como politica de sesion y ejecuta la operacion en DynamoDB.
+  Asi se comprueba de verdad cada politica sin crear roles (el Learner Lab no permite
+  iam:CreateRole ni iam:PutRolePolicy). Con ModoEscenario=resuelto crea tambien las
+  politicas de las tres tareas para comparar.
+
+Parameters:
+  ModoEscenario:
+    Type: String
+    Default: inicial
+    AllowedValues: [inicial, resuelto]
+    Description: inicial = punto de partida; resuelto = crea game-users-t1, game-users-t2 y game-users-t3.
+  DatosDeEjemplo:
+    Type: String
+    Default: 'si'
+    AllowedValues: ['si', 'no']
+    Description: Cargar 4 partidas de ejemplo (jugador-42 y jugador-77) en la tabla.
+
+Conditions:
+  Resuelto: !Equals [!Ref ModoEscenario, resuelto]
+  ConDatos: !Equals [!Ref DatosDeEjemplo, 'si']
+
+Resources:
+  GameScoresTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: GameScores
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: UserID, AttributeType: S}
+        - {AttributeName: GameTitle, AttributeType: S}
+      KeySchema:
+        - {AttributeName: UserID, KeyType: HASH}
+        - {AttributeName: GameTitle, KeyType: RANGE}
+
+  # Punto de partida del reto: demasiado permisiva
+  GameUsersPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: game-users-policy
+      Description: Politica inicial del reto Afina mi DynamoDB (demasiado permisiva)
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: 'dynamodb:*'
+            Resource: !GetAtt GameScoresTable.Arn
+
+  # Aplicacion del juego: prueba una politica como si fuera el rol del jugador
+  GameAppFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: GameApp
+      Description: Ejecuta una operacion en GameScores con los permisos de la politica indicada
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      Role: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole'
+      Environment:
+        Variables:
+          TABLE: !Ref GameScoresTable
+          ROLE_ARN: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole'
+      Code:
+        ZipFile: |
+          import json, os, boto3
+          from botocore.exceptions import ClientError
+          VAR = "${www.amazon.com:user_id}"
+          def handler(event, context):
+              usuario = event["usuario"]
+              nombre = event.get("politica", "game-users-policy")
+              cuenta = context.invoked_function_arn.split(":")[4]
+              iam = boto3.client("iam")
+              arn = f"arn:aws:iam::{cuenta}:policy/{nombre}"
+              ver = iam.get_policy(PolicyArn=arn)["Policy"]["DefaultVersionId"]
+              doc = iam.get_policy_version(PolicyArn=arn, VersionId=ver)["PolicyVersion"]["Document"]
+              doc = json.loads(json.dumps(doc).replace(VAR, usuario))
+              cred = boto3.client("sts").assume_role(
+                  RoleArn=os.environ["ROLE_ARN"], RoleSessionName=usuario,
+                  Policy=json.dumps(doc, separators=(",", ":")))["Credentials"]
+              ddb = boto3.client("dynamodb", aws_access_key_id=cred["AccessKeyId"],
+                  aws_secret_access_key=cred["SecretAccessKey"], aws_session_token=cred["SessionToken"])
+              tabla = os.environ["TABLE"]
+              op = event["operacion"]
+              attrs = event.get("atributos")
+              p = {"TableName": tabla}
+              if attrs:
+                  p["ProjectionExpression"] = ",".join(f"#a{i}" for i in range(len(attrs)))
+                  p["ExpressionAttributeNames"] = {f"#a{i}": a for i, a in enumerate(attrs)}
+              clave = {"UserID": {"S": event.get("jugador", usuario)}, "GameTitle": {"S": event.get("juego", "Galaxy Invaders")}}
+              try:
+                  if op == "GetItem":
+                      r = ddb.get_item(Key=clave, **p)
+                  elif op == "Query":
+                      p.setdefault("ExpressionAttributeNames", {})["#k"] = "UserID"
+                      if event.get("select"):
+                          p["Select"] = event["select"]
+                      r = ddb.query(KeyConditionExpression="#k = :u",
+                          ExpressionAttributeValues={":u": {"S": event.get("jugador", usuario)}}, **p)
+                  elif op == "Scan":
+                      r = ddb.scan(**p)
+                  elif op == "PutItem":
+                      item = {k: ({"N": str(v)} if isinstance(v, (int, float)) else {"S": str(v)})
+                              for k, v in event.get("item", {}).items()}
+                      item.update(clave)
+                      r = ddb.put_item(TableName=tabla, Item=item)
+                  elif op == "DeleteItem":
+                      r = ddb.delete_item(TableName=tabla, Key=clave)
+                  elif op == "DescribeTable":
+                      r = {"Table": ddb.describe_table(TableName=tabla)["Table"]["TableStatus"]}
+                  else:
+                      return {"resultado": "ERROR", "detalle": "operacion no soportada: " + op}
+                  r.pop("ResponseMetadata", None)
+                  return {"resultado": "PERMITIDO", "operacion": op, "usuario": usuario, "respuesta": r}
+              except ClientError as e:
+                  return {"resultado": "DENEGADO", "operacion": op, "usuario": usuario,
+                          "error": e.response["Error"]["Code"], "detalle": e.response["Error"]["Message"]}
+
+
+  PoliticaTarea1:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: Resuelto
+    Properties:
+      ManagedPolicyName: game-users-t1
+      Description: Tarea 1 - solo las acciones que necesita el juego
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+              - dynamodb:BatchGetItem
+              - dynamodb:BatchWriteItem
+              - dynamodb:DeleteItem
+              - dynamodb:Query
+            Resource: !GetAtt GameScoresTable.Arn
+
+  PoliticaTarea2:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: Resuelto
+    Properties:
+      ManagedPolicyName: game-users-t2
+      Description: Tarea 2 - cada jugador solo sus elementos
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+              - dynamodb:BatchGetItem
+              - dynamodb:BatchWriteItem
+              - dynamodb:DeleteItem
+              - dynamodb:Query
+            Resource: !GetAtt GameScoresTable.Arn
+            Condition:
+              ForAllValues:StringEquals:
+                dynamodb:LeadingKeys:
+                  - '${www.amazon.com:user_id}'
+
+  PoliticaTarea3:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: Resuelto
+    Properties:
+      ManagedPolicyName: game-users-t3
+      Description: Tarea 3 - solo los atributos permitidos
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+              - dynamodb:BatchGetItem
+              - dynamodb:BatchWriteItem
+              - dynamodb:DeleteItem
+              - dynamodb:Query
+            Resource: !GetAtt GameScoresTable.Arn
+            Condition:
+              ForAllValues:StringEquals:
+                dynamodb:LeadingKeys:
+                  - '${www.amazon.com:user_id}'
+                dynamodb:Attributes:
+                  - UserID
+                  - GameTitle
+                  - Wins
+                  - Losses
+                  - TopScore
+                  - TopScoreDateTime
+              StringEqualsIfExists:
+                dynamodb:Select: SPECIFIC_ATTRIBUTES
+
+  # Datos de ejemplo. No usa el modulo cfnresponse (en el Learner Lab no esta disponible
+  # para el codigo en linea): la respuesta a CloudFormation se envia con urllib.
+  SeedFunction:
+    Type: AWS::Lambda::Function
+    Condition: ConDatos
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      Role: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole'
+      Code:
+        ZipFile: |
+          import json, urllib.request, boto3
+          ITEMS = [
+              {"UserID": "jugador-42", "GameTitle": "Galaxy Invaders", "Wins": 12, "Losses": 3, "TopScore": 5842, "TopScoreDateTime": "2026-11-20T18:30:00Z", "Email": "jugador42@example.com"},
+              {"UserID": "jugador-42", "GameTitle": "Meteor Blasters", "Wins": 4, "Losses": 9, "TopScore": 1200, "TopScoreDateTime": "2026-11-28T10:05:00Z", "Email": "jugador42@example.com"},
+              {"UserID": "jugador-77", "GameTitle": "Galaxy Invaders", "Wins": 30, "Losses": 1, "TopScore": 9910, "TopScoreDateTime": "2026-12-01T21:12:00Z", "Email": "jugador77@example.com"},
+              {"UserID": "jugador-77", "GameTitle": "Starship X", "Wins": 7, "Losses": 7, "TopScore": 3150, "TopScoreDateTime": "2026-11-15T09:45:00Z", "Email": "jugador77@example.com"},
+          ]
+          def responder(event, context, estado, motivo=""):
+              body = json.dumps({"Status": estado, "Reason": motivo or "ver CloudWatch Logs",
+                  "PhysicalResourceId": "seed-gamescores", "StackId": event["StackId"],
+                  "RequestId": event["RequestId"], "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": {}}).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                  headers={"Content-Type": "", "Content-Length": str(len(body))})
+              urllib.request.urlopen(req, timeout=10)
+          def handler(event, context):
+              try:
+                  if event["RequestType"] == "Create":
+                      table = boto3.resource("dynamodb").Table(event["ResourceProperties"]["TableName"])
+                      with table.batch_writer() as batch:
+                          for item in ITEMS:
+                              batch.put_item(Item=item)
+                  responder(event, context, "SUCCESS")
+              except Exception as e:
+                  print(e)
+                  responder(event, context, "FAILED", str(e)[:200])
+
+  SeedData:
+    Type: Custom::SeedGameScores
+    Condition: ConDatos
+    Properties:
+      ServiceToken: !GetAtt SeedFunction.Arn
+      ServiceTimeout: 300
+      TableName: !Ref GameScoresTable
+
+Outputs:
+  TableName:
+    Value: !Ref GameScoresTable
+  TableArn:
+    Value: !GetAtt GameScoresTable.Arn
+  PoliticaInicial:
+    Value: !Ref GameUsersPolicy
+  FuncionDePruebas:
+    Description: Lambda para probar las politicas (pestana Probar)
+    Value: !Ref GameAppFunction
+  EventoDePrueba:
+    Description: Ejemplo de evento para GameApp
+    Value: '{"usuario": "jugador-42", "politica": "game-users-policy", "operacion": "Scan"}'
